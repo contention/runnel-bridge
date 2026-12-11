@@ -782,9 +782,13 @@ func (c *TmuxClient) ReorderWindows(ctx context.Context, sessionRef string, orde
 	targetIndices := make([]int, len(current))
 	indexByID := make(map[string]int, len(current))
 	idByIndex := make(map[int]string, len(current))
+	activeID := ""
 	for i, w := range current {
 		if !seen[w.ID] {
 			return errors.New("window list changed; try reordering again")
+		}
+		if w.Active {
+			activeID = w.ID
 		}
 		targetIndices[i] = w.Index
 		indexByID[w.ID] = w.Index
@@ -792,6 +796,7 @@ func (c *TmuxClient) ReorderWindows(ctx context.Context, sessionRef string, orde
 	}
 	sort.Ints(targetIndices)
 
+	args := make([]string, 0, len(orderedIDs)*6+4)
 	for pos, desiredID := range orderedIDs {
 		targetIdx := targetIndices[pos]
 		currentIdx := indexByID[desiredID]
@@ -802,14 +807,27 @@ func (c *TmuxClient) ReorderWindows(ctx context.Context, sessionRef string, orde
 		if occupantID == "" {
 			return errors.New("unexpected missing target window index")
 		}
-		_, stderr, err := c.run(ctx, "swap-window", "-d", "-s", desiredID, "-t", occupantID)
-		if err != nil {
-			return fmt.Errorf("tmux swap-window: %s: %w", strings.TrimSpace(stderr), err)
+		if len(args) > 0 {
+			args = append(args, ";")
 		}
+		args = append(args, "swap-window", "-d", "-s", desiredID, "-t", occupantID)
 		indexByID[desiredID] = targetIdx
 		indexByID[occupantID] = currentIdx
 		idByIndex[targetIdx] = desiredID
 		idByIndex[currentIdx] = occupantID
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	// tmux `swap-window` always focuses one of the swapped windows (-d selects src, without -d
+	// selects dst). Chaining `select-window` in the same tmux command invocation restores the
+	// previously active window atomically so reordering never switches tabs.
+	if activeID != "" {
+		args = append(args, ";", "select-window", "-t", activeID)
+	}
+	_, stderr, err := c.run(ctx, args...)
+	if err != nil {
+		return fmt.Errorf("tmux reorder windows: %s: %w", strings.TrimSpace(stderr), err)
 	}
 	return nil
 }

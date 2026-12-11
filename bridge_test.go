@@ -476,6 +476,7 @@ func TestWindowPanesZoomAndReorder(t *testing.T) {
 	sendJSON(t, ctx, conn, map[string]any{"type": "new_window", "name": "third"})
 	three := waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 3 })
 
+	activeBeforeReorder := three[2].ID // "third" is active after new_window
 	desiredOrder := []string{three[2].ID, three[0].ID, three[1].ID}
 	sendJSON(t, ctx, conn, map[string]any{
 		"type":  "reorder_windows",
@@ -488,20 +489,37 @@ func TestWindowPanesZoomAndReorder(t *testing.T) {
 			w[1].ID == desiredOrder[1] &&
 			w[2].ID == desiredOrder[2]
 	})
-	if reordered[0].Name != "third" || !reordered[1].Zoomed || reordered[1].Panes != 2 {
+	if reordered[0].Name != "third" || !reordered[0].Active || !reordered[1].Zoomed || reordered[1].Panes != 2 {
 		t.Fatalf("unexpected reordered windows metadata: %+v", reordered)
+	}
+
+	// Reorder again moving an INACTIVE window into the active window's slot (index 0) and
+	// verify the active window ("third") stays active and does not jump to another tab.
+	secondOrder := []string{reordered[1].ID, reordered[2].ID, reordered[0].ID}
+	sendJSON(t, ctx, conn, map[string]any{
+		"type":  "reorder_windows",
+		"order": secondOrder,
+	})
+	reordered2 := waitWindows(t, windowsCh, func(w []Window) bool {
+		return len(w) == 3 &&
+			w[0].ID == secondOrder[0] &&
+			w[1].ID == secondOrder[1] &&
+			w[2].ID == secondOrder[2]
+	})
+	if reordered2[2].ID != activeBeforeReorder || !reordered2[2].Active || reordered2[0].Active || reordered2[1].Active {
+		t.Fatalf("expected active window %s to remain active after reorder, got %+v", activeBeforeReorder, reordered2)
 	}
 
 	// Close the active pane in the 2-pane window and verify pane count returns to 1.
 	sendJSON(t, ctx, conn, map[string]any{
 		"type": "close_pane",
-		"id":   reordered[1].ID,
+		"id":   reordered2[0].ID,
 	})
 	afterClosePane := waitWindows(t, windowsCh, func(w []Window) bool {
-		return len(w) == 3 && w[1].ID == reordered[1].ID && w[1].Panes == 1 && !w[1].Zoomed
+		return len(w) == 3 && w[0].ID == reordered2[0].ID && w[0].Panes == 1 && !w[0].Zoomed
 	})
-	if afterClosePane[1].Panes != 1 || afterClosePane[1].Zoomed {
-		t.Fatalf("expected 1 unzoomed pane after close_pane, got %+v", afterClosePane[1])
+	if afterClosePane[0].Panes != 1 || afterClosePane[0].Zoomed {
+		t.Fatalf("expected 1 unzoomed pane after close_pane, got %+v", afterClosePane[0])
 	}
 }
 
