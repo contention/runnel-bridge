@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -123,7 +125,7 @@ func isPathWithin(root, target string) bool {
 }
 
 func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
-	home, _ := os.UserHomeDir()
+	home := s.homeDir
 	cleanPath := resolvePath(r.URL.Query().Get("path"), home)
 	showHidden := parseBoolQuery(r, "hidden")
 
@@ -132,7 +134,14 @@ func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := os.Stat(cleanPath)
+	dirFile, err := os.Open(cleanPath)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
+	defer dirFile.Close()
+
+	info, err := dirFile.Stat()
 	if err != nil {
 		writeFSError(w, err)
 		return
@@ -142,44 +151,56 @@ func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dirEntries, err := os.ReadDir(cleanPath)
-	if err != nil {
-		writeFSError(w, err)
-		return
+	type sortableDir struct {
+		entry DirEntry
+		lower string
 	}
+	collected := make([]sortableDir, 0, 64)
+	truncated := false
 
-	entries := make([]DirEntry, 0, min(len(dirEntries), maxListEntries))
-	for _, entry := range dirEntries {
-		name := entry.Name()
-		if !showHidden && strings.HasPrefix(name, ".") {
-			continue
-		}
-		fullPath := filepath.Join(cleanPath, name)
-		isDir := entry.IsDir()
-		if !isDir && entry.Type()&os.ModeSymlink != 0 {
-			if targetInfo, statErr := os.Stat(fullPath); statErr == nil && targetInfo.IsDir() {
-				if s.checkAllowedPath(fullPath) == nil {
-					isDir = true
+	for {
+		batch, readErr := dirFile.ReadDir(1024)
+		for _, entry := range batch {
+			name := entry.Name()
+			if !showHidden && strings.HasPrefix(name, ".") {
+				continue
+			}
+			fullPath := filepath.Join(cleanPath, name)
+			isDir := entry.IsDir()
+			if !isDir && entry.Type()&os.ModeSymlink != 0 {
+				if targetInfo, statErr := os.Stat(fullPath); statErr == nil && targetInfo.IsDir() {
+					if s.checkAllowedPath(fullPath) == nil {
+						isDir = true
+					}
 				}
 			}
+			if !isDir {
+				continue
+			}
+			if len(collected) >= maxListEntries {
+				truncated = true
+				break
+			}
+			collected = append(collected, sortableDir{
+				entry: DirEntry{Name: name, Path: fullPath},
+				lower: strings.ToLower(name),
+			})
 		}
-		if !isDir {
-			continue
+		if truncated || errors.Is(readErr, io.EOF) {
+			break
 		}
-		entries = append(entries, DirEntry{
-			Name: name,
-			Path: fullPath,
-		})
+		if readErr != nil {
+			writeFSError(w, readErr)
+			return
+		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+	sort.Slice(collected, func(i, j int) bool {
+		return collected[i].lower < collected[j].lower
 	})
-
-	truncated := false
-	if len(entries) > maxListEntries {
-		entries = entries[:maxListEntries]
-		truncated = true
+	entries := make([]DirEntry, len(collected))
+	for i, item := range collected {
+		entries[i] = item.entry
 	}
 
 	parent := ""
@@ -201,7 +222,7 @@ func (s *Server) handleListDirs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
-	home, _ := os.UserHomeDir()
+	home := s.homeDir
 	cleanPath := resolvePath(r.URL.Query().Get("path"), home)
 	showHidden := parseBoolQuery(r, "hidden")
 
@@ -210,7 +231,14 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := os.Stat(cleanPath)
+	dirFile, err := os.Open(cleanPath)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
+	defer dirFile.Close()
+
+	info, err := dirFile.Stat()
 	if err != nil {
 		writeFSError(w, err)
 		return
@@ -220,60 +248,76 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	dirEntries, err := os.ReadDir(cleanPath)
-	if err != nil {
-		writeFSError(w, err)
-		return
+	type sortableFile struct {
+		entry FileEntry
+		lower string
 	}
+	collected := make([]sortableFile, 0, 64)
+	truncated := false
 
-	entries := make([]FileEntry, 0, min(len(dirEntries), maxListEntries))
-	for _, entry := range dirEntries {
-		name := entry.Name()
-		if !showHidden && strings.HasPrefix(name, ".") {
-			continue
-		}
-		fullPath := filepath.Join(cleanPath, name)
-
-		var statInfo os.FileInfo
-		var statErr error
-		if entry.Type()&os.ModeSymlink != 0 {
-			if s.checkAllowedPath(fullPath) != nil {
+	for {
+		batch, readErr := dirFile.ReadDir(1024)
+		for _, entry := range batch {
+			name := entry.Name()
+			if !showHidden && strings.HasPrefix(name, ".") {
 				continue
 			}
-			statInfo, statErr = os.Stat(fullPath)
-		} else {
-			statInfo, statErr = entry.Info()
-		}
-		if statErr != nil {
-			// Skip broken symlinks or unreadable special entries gracefully.
-			continue
-		}
+			fullPath := filepath.Join(cleanPath, name)
 
-		isDir := statInfo.IsDir()
-		var size int64
-		if !isDir {
-			size = statInfo.Size()
+			var statInfo os.FileInfo
+			var statErr error
+			if entry.Type()&os.ModeSymlink != 0 {
+				if s.checkAllowedPath(fullPath) != nil {
+					continue
+				}
+				statInfo, statErr = os.Stat(fullPath)
+			} else {
+				statInfo, statErr = entry.Info()
+			}
+			if statErr != nil {
+				// Skip broken symlinks or unreadable special entries gracefully.
+				continue
+			}
+
+			if len(collected) >= maxListEntries {
+				truncated = true
+				break
+			}
+
+			isDir := statInfo.IsDir()
+			var size int64
+			if !isDir {
+				size = statInfo.Size()
+			}
+			collected = append(collected, sortableFile{
+				entry: FileEntry{
+					Name:     name,
+					Path:     fullPath,
+					IsDir:    isDir,
+					Size:     size,
+					Modified: statInfo.ModTime().Unix(),
+				},
+				lower: strings.ToLower(name),
+			})
 		}
-		entries = append(entries, FileEntry{
-			Name:     name,
-			Path:     fullPath,
-			IsDir:    isDir,
-			Size:     size,
-			Modified: statInfo.ModTime().Unix(),
-		})
+		if truncated || errors.Is(readErr, io.EOF) {
+			break
+		}
+		if readErr != nil {
+			writeFSError(w, readErr)
+			return
+		}
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		if entries[i].IsDir != entries[j].IsDir {
-			return entries[i].IsDir
+	sort.Slice(collected, func(i, j int) bool {
+		if collected[i].entry.IsDir != collected[j].entry.IsDir {
+			return collected[i].entry.IsDir
 		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+		return collected[i].lower < collected[j].lower
 	})
-
-	truncated := false
-	if len(entries) > maxListEntries {
-		entries = entries[:maxListEntries]
-		truncated = true
+	entries := make([]FileEntry, len(collected))
+	for i, item := range collected {
+		entries[i] = item.entry
 	}
 
 	parent := ""
@@ -295,7 +339,7 @@ func (s *Server) handleListFiles(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
-	home, _ := os.UserHomeDir()
+	home := s.homeDir
 	rawPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	if rawPath == "" {
 		writeJSONError(w, http.StatusBadRequest, "path is required")
@@ -308,7 +352,16 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	info, err := os.Stat(cleanPath)
+	// Open with O_NONBLOCK so a racing symlink swap to a FIFO never blocks open().
+	f, err := os.OpenFile(cleanPath, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		writeFSError(w, err)
+		return
+	}
+	defer f.Close()
+
+	// Stat the opened file descriptor directly to avoid Stat->Open TOCTOU races.
+	info, err := f.Stat()
 	if err != nil {
 		writeFSError(w, err)
 		return
@@ -334,13 +387,6 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, baseResp)
 		return
 	}
-
-	f, err := os.Open(cleanPath)
-	if err != nil {
-		writeFSError(w, err)
-		return
-	}
-	defer f.Close()
 
 	data, err := io.ReadAll(io.LimitReader(f, maxFileReadBytes+1))
 	if err != nil {
@@ -368,7 +414,7 @@ func (s *Server) handleReadFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
-	home, _ := os.UserHomeDir()
+	home := s.homeDir
 	// Allow up to 2 MB content plus JSON overhead.
 	req, ok := decodeJSONBody[FileWriteRequest](w, r, maxFileReadBytes+128*1024, false)
 	if !ok {
@@ -408,6 +454,10 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 		mode = info.Mode().Perm()
 
 		if !req.Force && req.ExpectedSHA256 != "" {
+			if info.Size() > maxFileReadBytes {
+				writeJSONError(w, http.StatusConflict, "file has changed on disk since it was opened")
+				return
+			}
 			currentHex, hashErr := hashFileSHA256(cleanPath)
 			if hashErr != nil {
 				writeFSError(w, hashErr)
@@ -418,7 +468,12 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
-	} else if !os.IsNotExist(err) {
+	} else if os.IsNotExist(err) {
+		if !req.Force && req.ExpectedSHA256 != "" {
+			writeJSONError(w, http.StatusConflict, "file was deleted on disk since it was opened")
+			return
+		}
+	} else {
 		writeFSError(w, err)
 		return
 	}
@@ -477,15 +532,19 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 }
 
 func hashFileSHA256(path string) (string, error) {
-	f, err := os.Open(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	n, err := io.Copy(h, io.LimitReader(f, maxFileReadBytes+1))
+	if err != nil {
 		return "", err
+	}
+	if n > maxFileReadBytes {
+		return "", nil
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
@@ -503,17 +562,36 @@ func (s *Server) quickRoots(home string) []DirEntry {
 		return roots
 	}
 
-	s.rootsCacheMu.Lock()
-	defer s.rootsCacheMu.Unlock()
-	if time.Since(s.rootsCachedAt) < quickRootsTTL && s.cachedQuickRoots != nil {
-		out := make([]DirEntry, len(s.cachedQuickRoots))
-		copy(out, s.cachedQuickRoots)
-		return out
+	readCache := func() ([]DirEntry, bool) {
+		s.rootsCacheMu.Lock()
+		defer s.rootsCacheMu.Unlock()
+		if time.Since(s.rootsCachedAt) < quickRootsTTL && s.cachedQuickRoots != nil {
+			out := make([]DirEntry, len(s.cachedQuickRoots))
+			copy(out, s.cachedQuickRoots)
+			return out, true
+		}
+		return nil, false
+	}
+
+	if cached, ok := readCache(); ok {
+		return cached
+	}
+
+	// Perform blocking filesystem mount scans outside rootsCacheMu so cache readers
+	// are not stalled by slow network mounts.
+	s.rootsRefreshMu.Lock()
+	defer s.rootsRefreshMu.Unlock()
+
+	if cached, ok := readCache(); ok {
+		return cached
 	}
 
 	roots := discoverQuickRoots(home)
+	s.rootsCacheMu.Lock()
 	s.cachedQuickRoots = roots
 	s.rootsCachedAt = time.Now()
+	s.rootsCacheMu.Unlock()
+
 	out := make([]DirEntry, len(roots))
 	copy(out, roots)
 	return out
@@ -582,8 +660,8 @@ func discoverQuickRootsForOS(goos, home, volumesDir string, mountDirs []string, 
 				if err != nil || !info.IsDir() {
 					continue
 				}
-				// Skip empty mountpoints so unmounted placeholder dirs don't clutter the bar.
-				if sub, readErr := os.ReadDir(full); readErr == nil && len(sub) == 0 {
+				// Skip empty mountpoints in O(1) without reading entire directory trees.
+				if isDirEmpty(full) {
 					continue
 				}
 				addRoot(name, full)
@@ -592,4 +670,14 @@ func discoverQuickRootsForOS(goos, home, volumesDir string, mountDirs []string, 
 	}
 
 	return roots
+}
+
+func isDirEmpty(dir string) bool {
+	f, err := os.Open(dir)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	names, err := f.Readdirnames(1)
+	return err == io.EOF && len(names) == 0
 }

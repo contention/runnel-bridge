@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -19,16 +18,20 @@ import (
 
 var (
 	ErrNotGitRepo     = errors.New("not a git repository")
-	validCommitRef    = regexp.MustCompile(`^[0-9a-fA-F]{4,40}$`)
+	validCommitRef    = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
 	validBranchNameRe = regexp.MustCompile(`^[a-zA-Z0-9._/@-]{1,128}$`)
 	gitRemoteURLRe    = regexp.MustCompile(`https?://[^\s<>"]+`)
 	gitPushRefRe      = regexp.MustCompile(`(?m)^\s*(?:\*\s+\[new branch\]|[0-9a-fA-F]+\.\.\.?[0-9a-fA-F]+)\s+\S+\s+->\s+(\S+)`)
 )
 
 const (
-	maxDiffBytes         = 1024 * 1024 // 1 MB diff cap
+	maxDiffBytes         = 1024 * 1024     // 1 MB diff cap
+	maxGitOutputBytes    = 2 * 1024 * 1024 // 2 MB cap for general git subprocess output
+	maxGitStatusBytes    = 4 * 1024 * 1024 // 4 MB cap for git status porcelain output
+	maxGitStatusEntries  = 5000            // Per-section entry cap matching /fs/list
 	defaultGitTimeout    = 15 * time.Second
 	defaultGitNetTimeout = 60 * time.Second
+	gitFieldSep          = "\x1f"
 )
 
 type GitFileStatus struct {
@@ -87,10 +90,13 @@ func runGitWithTimeout(ctx context.Context, timeout time.Duration, dir string, a
 	defer cancel()
 	fullArgs := append([]string{"-C", dir}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	// GIT_LITERAL_PATHSPECS=1 disables pathspec magic/globs (e.g. `:(glob)*`, `*`)
+	// so validated relative file paths are always treated strictly as literal paths.
+	cmd.Env = cleanSubprocessEnv("GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
+	stdout := newLimitedBuffer(maxGitOutputBytes)
+	stderr := newLimitedBuffer(256 * 1024)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	return stdout.String(), stderr.String(), err
 }
@@ -99,12 +105,17 @@ func runGit(ctx context.Context, dir string, args ...string) (string, string, er
 	return runGitWithTimeout(ctx, defaultGitTimeout, dir, args...)
 }
 
+func runGitReadOnly(ctx context.Context, dir string, args ...string) (string, string, error) {
+	roArgs := append([]string{"-c", "core.fsmonitor=false"}, args...)
+	return runGitWithTimeout(ctx, defaultGitTimeout, dir, roArgs...)
+}
+
 func runGitLimited(ctx context.Context, dir string, maxOut int, args ...string) (out string, truncated bool, stderr string, err error) {
 	ctx, cancel := context.WithTimeout(ctx, defaultGitTimeout)
 	defer cancel()
-	fullArgs := append([]string{"-C", dir}, args...)
+	fullArgs := append([]string{"-C", dir, "-c", "core.fsmonitor=false"}, args...)
 	cmd := exec.CommandContext(ctx, "git", fullArgs...)
-	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	cmd.Env = cleanSubprocessEnv("GIT_TERMINAL_PROMPT=0", "GIT_LITERAL_PATHSPECS=1")
 	outBuf := newLimitedBuffer(maxOut)
 	errBuf := newLimitedBuffer(64 * 1024)
 	cmd.Stdout = outBuf
@@ -114,12 +125,11 @@ func runGitLimited(ctx context.Context, dir string, maxOut int, args ...string) 
 }
 
 func (s *Server) resolveGitRoot(ctx context.Context, rawPath string) (string, error) {
-	home, _ := os.UserHomeDir()
-	clean := resolvePath(rawPath, home)
+	clean := resolvePath(rawPath, s.homeDir)
 	if err := s.checkAllowedPath(clean); err != nil {
 		return "", err
 	}
-	out, _, err := runGit(ctx, clean, "rev-parse", "--show-toplevel")
+	out, _, err := runGitReadOnly(ctx, clean, "rev-parse", "--show-toplevel")
 	if err != nil {
 		return "", ErrNotGitRepo
 	}
@@ -156,11 +166,11 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		statusOut, statusStderr, statusErr = runGit(r.Context(), root, "status", "--porcelain=v2", "--branch", "-uall", "-z")
+		statusOut, _, statusStderr, statusErr = runGitLimited(r.Context(), root, maxGitStatusBytes, "status", "--porcelain=v2", "--branch", "-uall", "-z")
 	}()
 	go func() {
 		defer wg.Done()
-		logOut, _, logErr = runGit(r.Context(), root, "log", "-n", "20", "--format=%h%x09%s%x09%cr%x09%an")
+		logOut, _, logErr = runGitReadOnly(r.Context(), root, "log", "-n", "20", "--format=%h%x1f%s%x1f%cr%x1f%an")
 	}()
 	wg.Wait()
 
@@ -172,7 +182,7 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	resp := parseGitStatusPorcelainV2Z(root, statusOut)
 	if logErr == nil {
 		for _, line := range splitNonEmptyLines(logOut) {
-			parts := strings.SplitN(line, "\t", 4)
+			parts := strings.SplitN(line, gitFieldSep, 4)
 			if len(parts) == 4 {
 				resp.RecentCommits = append(resp.RecentCommits, GitCommit{
 					Hash:         parts[0],
@@ -215,18 +225,20 @@ func parseGitStatusPorcelainV2Z(root, raw string) GitStatusResponse {
 				resp.Behind, _ = strconv.Atoi(strings.TrimPrefix(fields[1], "-"))
 			}
 		case strings.HasPrefix(rec, "? "):
-			p := strings.TrimPrefix(rec, "? ")
-			resp.Untracked = append(resp.Untracked, GitFileStatus{Path: p, Status: "?"})
+			if len(resp.Untracked) < maxGitStatusEntries {
+				p := strings.TrimPrefix(rec, "? ")
+				resp.Untracked = append(resp.Untracked, GitFileStatus{Path: p, Status: "?"})
+			}
 		case strings.HasPrefix(rec, "1 "):
 			// 1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>
 			parts := strings.SplitN(rec, " ", 9)
 			if len(parts) == 9 && len(parts[1]) == 2 {
 				xy := parts[1]
 				p := parts[8]
-				if xy[0] != '.' {
+				if xy[0] != '.' && len(resp.Staged) < maxGitStatusEntries {
 					resp.Staged = append(resp.Staged, GitFileStatus{Path: p, Status: string(xy[0])})
 				}
-				if xy[1] != '.' {
+				if xy[1] != '.' && len(resp.Unstaged) < maxGitStatusEntries {
 					resp.Unstaged = append(resp.Unstaged, GitFileStatus{Path: p, Status: string(xy[1])})
 				}
 			}
@@ -236,10 +248,10 @@ func parseGitStatusPorcelainV2Z(root, raw string) GitStatusResponse {
 			if len(parts) == 10 && len(parts[1]) == 2 {
 				xy := parts[1]
 				p := parts[9]
-				if xy[0] != '.' {
+				if xy[0] != '.' && len(resp.Staged) < maxGitStatusEntries {
 					resp.Staged = append(resp.Staged, GitFileStatus{Path: p, Status: string(xy[0])})
 				}
-				if xy[1] != '.' {
+				if xy[1] != '.' && len(resp.Unstaged) < maxGitStatusEntries {
 					resp.Unstaged = append(resp.Unstaged, GitFileStatus{Path: p, Status: string(xy[1])})
 				}
 			}
@@ -249,7 +261,7 @@ func parseGitStatusPorcelainV2Z(root, raw string) GitStatusResponse {
 			}
 		case strings.HasPrefix(rec, "u "):
 			parts := strings.SplitN(rec, " ", 11)
-			if len(parts) == 11 {
+			if len(parts) == 11 && len(resp.Unstaged) < maxGitStatusEntries {
 				resp.Unstaged = append(resp.Unstaged, GitFileStatus{Path: parts[10], Status: "U"})
 			}
 		}
@@ -322,8 +334,13 @@ func (s *Server) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, GitDiffResponse{Binary: true})
 			return
 		}
-		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 		var b strings.Builder
+		if len(data) == 0 {
+			fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n", file, file, file)
+			writeDiffOutput(w, b.String(), false)
+			return
+		}
+		lines := strings.Split(strings.TrimSuffix(string(data), "\n"), "\n")
 		fmt.Fprintf(&b, "diff --git a/%s b/%s\nnew file\n--- /dev/null\n+++ b/%s\n@@ -0,0 +1,%d @@\n", file, file, file, len(lines))
 		for _, ln := range lines {
 			b.WriteByte('+')
@@ -650,17 +667,17 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		branchOut, branchStderr, branchErr = runGit(
+		branchOut, branchStderr, branchErr = runGitReadOnly(
 			r.Context(),
 			root,
 			"branch",
 			"--sort=-committerdate",
-			"--format=%(HEAD)%09%(refname:short)%09%(upstream:short)%09%(committerdate:relative)%09%(contents:subject)",
+			"--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(committerdate:relative)%1f%(contents:subject)",
 		)
 	}()
 	go func() {
 		defer wg.Done()
-		mergedOut, _, mergedErr = runGit(r.Context(), root, "branch", "--merged", "HEAD", "--format=%(refname:short)")
+		mergedOut, _, mergedErr = runGitReadOnly(r.Context(), root, "branch", "--merged", "HEAD", "--format=%(refname:short)")
 	}()
 	wg.Wait()
 
@@ -680,7 +697,7 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	var currentBranch *GitBranch
 	current := ""
 	for _, line := range splitNonEmptyLines(branchOut) {
-		parts := strings.SplitN(line, "\t", 5)
+		parts := strings.SplitN(line, gitFieldSep, 5)
 		if len(parts) < 2 {
 			continue
 		}
@@ -844,10 +861,11 @@ func safeRepoFile(root, rel string) (string, error) {
 		return "", errors.New("path escapes repository root")
 	}
 
-	// Forbid targeting .git or anything inside .git.
-	topSegment := strings.Split(filepath.ToSlash(diff), "/")[0]
-	if topSegment == ".git" {
-		return "", errors.New("cannot operate on .git directory")
+	// Forbid targeting .git (case-insensitively, for APFS/HFS+) or any nested .git directory.
+	for _, seg := range strings.Split(filepath.ToSlash(diff), "/") {
+		if strings.EqualFold(seg, ".git") {
+			return "", errors.New("cannot operate on .git directory")
+		}
 	}
 
 	// Ensure no parent directory or target symlink escapes cleanRoot.

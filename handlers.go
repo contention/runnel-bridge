@@ -6,16 +6,23 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+const defaultMaxWSConnections = 64
+
 type ServerConfig struct {
-	FSRoots         []string
-	ReadOnly        bool
-	AllowQueryToken bool
-	ListenPort      int
-	Tailscale       *TailscaleClient
+	FSRoots          []string
+	ReadOnly         bool
+	AllowQueryToken  bool
+	TrustProxy       bool
+	DisableFunnel    bool
+	MaxWSConnections int
+	ListenPort       int
+	Tailscale        *TailscaleClient
 }
 
 type HealthResponse struct {
@@ -29,6 +36,7 @@ type HealthResponse struct {
 
 type savedStatusState struct {
 	mu                 sync.Mutex
+	refs               int // guarded by Server.statusMu; prevents ABA map eviction while in use
 	count              int
 	hadLocal           bool
 	prevValue          string
@@ -42,6 +50,7 @@ type Server struct {
 	token     string
 	cfg       ServerConfig
 
+	homeDir      string
 	allowedRoots []string
 
 	statusMu    sync.Mutex
@@ -50,12 +59,16 @@ type Server struct {
 	clientsMu      sync.Mutex
 	clientSessions map[string]*attachSession
 
-	activeWS sync.WaitGroup
+	activeWS      sync.WaitGroup
+	activeWSCount atomic.Int64
+	maxActiveWS   int64
 
+	rootsRefreshMu   sync.Mutex
 	rootsCacheMu     sync.Mutex
 	cachedQuickRoots []DirEntry
 	rootsCachedAt    time.Time
 
+	tmuxRefreshMu sync.Mutex
 	tmuxCheckMu   sync.Mutex
 	cachedTmuxOK  bool
 	cachedTmuxVer string
@@ -82,16 +95,42 @@ func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
 	if tsClient == nil {
 		tsClient = NewTailscaleClient(cfg.ListenPort)
 	}
+	if cfg.DisableFunnel {
+		tsClient.disableFunnel = true
+	}
+
+	maxWS := int64(cfg.MaxWSConnections)
+	if maxWS <= 0 {
+		maxWS = defaultMaxWSConnections
+	}
 
 	return &Server{
 		tmux:           tmux,
 		tailscale:      tsClient,
 		token:          token,
 		cfg:            cfg,
+		homeDir:        home,
 		allowedRoots:   resolvedRoots,
 		statusSaves:    make(map[string]*savedStatusState),
 		clientSessions: make(map[string]*attachSession),
+		maxActiveWS:    maxWS,
 	}
+}
+
+func (s *Server) tryAcquireWSSlot() bool {
+	for {
+		cur := s.activeWSCount.Load()
+		if cur >= s.maxActiveWS {
+			return false
+		}
+		if s.activeWSCount.CompareAndSwap(cur, cur+1) {
+			return true
+		}
+	}
+}
+
+func (s *Server) releaseWSSlot() {
+	s.activeWSCount.Add(-1)
 }
 
 // evictClientSession cancels any lingering attachSession for the same mobile clientID
@@ -140,23 +179,41 @@ func (s *Server) WaitActiveConnections(ctx context.Context) {
 	}
 }
 
-func (s *Server) getOrCreateStatusState(sessionID string) *savedStatusState {
+func (s *Server) acquireStatusStateRef(sessionID string, create bool) *savedStatusState {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
 	st, ok := s.statusSaves[sessionID]
 	if !ok {
+		if !create {
+			return nil
+		}
 		st = &savedStatusState{}
 		s.statusSaves[sessionID] = st
 	}
+	st.refs++
 	return st
+}
+
+func (s *Server) releaseStatusStateRef(sessionID string, st *savedStatusState) {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	st.refs--
+	if st.refs <= 0 && st.count == 0 {
+		if cur, exists := s.statusSaves[sessionID]; exists && cur == st {
+			delete(s.statusSaves, sessionID)
+		}
+	}
 }
 
 // acquireHiddenStatus hides the tmux status bar and sets `window-size latest` for
 // sessionID on the first attached client, serializing tmux calls per-session.
 func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
-	st := s.getOrCreateStatusState(sessionID)
+	st := s.acquireStatusStateRef(sessionID, true)
 	st.mu.Lock()
-	defer st.mu.Unlock()
+	defer func() {
+		st.mu.Unlock()
+		s.releaseStatusStateRef(sessionID, st)
+	}()
 
 	if st.count > 0 {
 		st.count++
@@ -170,51 +227,40 @@ func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
 	st.hadLocalWindowSize = hadLocalWS
 	st.prevWindowSize = prevWS
 	st.count = 1
-	_ = s.tmux.SetSessionStatus(ctx, sessionID, "off", false)
-	_ = s.tmux.SetSessionWindowSize(ctx, sessionID, "latest", false)
-	_ = s.tmux.ClearWindowLocalSizeOverride(ctx, sessionID)
+	_ = s.tmux.SetSessionAttachOptions(ctx, sessionID)
 }
 
 func (s *Server) releaseHiddenStatus(sessionID string) {
-	s.statusMu.Lock()
-	st, ok := s.statusSaves[sessionID]
-	s.statusMu.Unlock()
-	if !ok {
+	st := s.acquireStatusStateRef(sessionID, false)
+	if st == nil {
 		return
 	}
 
+	// Keep st.mu held across tmux restore so a reconnecting client cannot observe
+	// half-restored options or race its hide against our restore.
 	st.mu.Lock()
-	if st.count <= 0 {
+	defer func() {
 		st.mu.Unlock()
+		s.releaseStatusStateRef(sessionID, st)
+	}()
+
+	if st.count <= 0 {
 		return
 	}
 	st.count--
 	if st.count > 0 {
-		st.mu.Unlock()
 		return
 	}
-	savedVal := st.prevValue
-	savedHadLocal := st.hadLocal
-	savedWS := st.prevWindowSize
-	savedHadLocalWS := st.hadLocalWindowSize
-	st.mu.Unlock()
-
 	restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	_ = s.tmux.SetSessionStatus(restoreCtx, sessionID, savedVal, !savedHadLocal)
-	_ = s.tmux.SetSessionWindowSize(restoreCtx, sessionID, savedWS, !savedHadLocalWS)
-
-	// Clean up idle entry if no new client acquired it in the meantime.
-	s.statusMu.Lock()
-	if cur, exists := s.statusSaves[sessionID]; exists && cur == st {
-		if st.mu.TryLock() {
-			if st.count == 0 {
-				delete(s.statusSaves, sessionID)
-			}
-			st.mu.Unlock()
-		}
-	}
-	s.statusMu.Unlock()
+	_ = s.tmux.RestoreSessionAttachOptions(
+		restoreCtx,
+		sessionID,
+		st.prevValue,
+		st.hadLocal,
+		st.prevWindowSize,
+		st.hadLocalWindowSize,
+	)
 }
 
 func (s *Server) requireWritable(next http.HandlerFunc) http.HandlerFunc {
@@ -235,9 +281,9 @@ func (s *Server) Handler() http.Handler {
 
 	authed := http.NewServeMux()
 	authed.HandleFunc("GET /sessions", s.handleListSessions)
-	authed.HandleFunc("POST /sessions", s.handleCreateSession)
-	authed.HandleFunc("PATCH /sessions/{name}", s.handleUpdateSession)
-	authed.HandleFunc("DELETE /sessions/{name}", s.handleDeleteSession)
+	authed.HandleFunc("POST /sessions", s.requireWritable(s.handleCreateSession))
+	authed.HandleFunc("PATCH /sessions/{name}", s.requireWritable(s.handleUpdateSession))
+	authed.HandleFunc("DELETE /sessions/{name}", s.requireWritable(s.handleDeleteSession))
 	authed.HandleFunc("GET /sessions/{name}/windows", s.handleListWindows)
 	authed.HandleFunc("GET /sessions/{name}/cwd", s.handleSessionCWD)
 	authed.HandleFunc("GET /sessions/{name}/attach", s.handleAttach)
@@ -260,7 +306,7 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("POST /tailscale/serve/start", s.requireWritable(s.handleTailscaleServeStart))
 	authed.HandleFunc("POST /tailscale/serve/stop", s.requireWritable(s.handleTailscaleServeStop))
 
-	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, authed))
+	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, s.cfg.TrustProxy, authed))
 	return mux
 }
 
@@ -277,13 +323,33 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) checkTmuxCached(ctx context.Context) (bool, string) {
-	s.tmuxCheckMu.Lock()
-	if s.cachedTmuxOK && time.Since(s.tmuxCheckedAt) < 10*time.Second {
-		ok, ver := s.cachedTmuxOK, s.cachedTmuxVer
-		s.tmuxCheckMu.Unlock()
+	readCache := func() (bool, string, bool) {
+		s.tmuxCheckMu.Lock()
+		defer s.tmuxCheckMu.Unlock()
+		if s.tmuxCheckedAt.IsZero() {
+			return false, "", false
+		}
+		ttl := 10 * time.Second
+		if !s.cachedTmuxOK {
+			ttl = 5 * time.Second
+		}
+		if time.Since(s.tmuxCheckedAt) < ttl {
+			return s.cachedTmuxOK, s.cachedTmuxVer, true
+		}
+		return false, "", false
+	}
+
+	if ok, ver, fresh := readCache(); fresh {
 		return ok, ver
 	}
-	s.tmuxCheckMu.Unlock()
+
+	// Serialize refreshes so concurrent /health probes don't stampede subprocesses.
+	s.tmuxRefreshMu.Lock()
+	defer s.tmuxRefreshMu.Unlock()
+
+	if ok, ver, fresh := readCache(); fresh {
+		return ok, ver
+	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
@@ -317,6 +383,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if trimmedDir := strings.TrimSpace(req.Dir); trimmedDir != "" {
+		cleanDir := resolvePath(trimmedDir, s.homeDir)
+		if err := s.checkAllowedPath(cleanDir); err != nil {
+			writeFSError(w, err)
+			return
+		}
+	}
+
 	session, err := s.tmux.NewSession(r.Context(), req.Name, req.Dir)
 	if err != nil {
 		writeTmuxError(w, err)
@@ -335,6 +409,16 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeJSONBody[updateSessionRequest](w, r, 4096, false)
 	if !ok {
 		return
+	}
+
+	if req.Dir != nil {
+		if trimmedDir := strings.TrimSpace(*req.Dir); trimmedDir != "" {
+			cleanDir := resolvePath(trimmedDir, s.homeDir)
+			if err := s.checkAllowedPath(cleanDir); err != nil {
+				writeFSError(w, err)
+				return
+			}
+		}
 	}
 
 	if req.Name != nil && *req.Name != currentName {

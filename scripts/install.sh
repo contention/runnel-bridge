@@ -40,12 +40,19 @@ verify_sha256() {
     elif command -v shasum >/dev/null 2>&1; then
         actual="$(shasum -a 256 "$file" | awk '{print $1}')"
     else
-        warn "sha256sum/shasum not found; skipping checksum verification."
-        return 0
+        error "Neither sha256sum nor shasum found; refusing to install unverified binary."
     fi
     if [ "$actual" != "$expected" ]; then
         error "Checksum mismatch for $file (expected $expected, got $actual)"
     fi
+}
+
+validate_version() {
+    case "$1" in
+        ''|*[!a-zA-Z0-9._+-]*|*..*|/*)
+            error "Invalid RUNNEL_BRIDGE_VERSION: $1"
+            ;;
+    esac
 }
 
 install_from_source() {
@@ -93,18 +100,21 @@ if [ -z "$VERSION" ]; then
 fi
 
 if [ -n "$VERSION" ]; then
+    validate_version "$VERSION"
     VER_NUM="${VERSION#v}"
     ARCHIVE="${BIN_NAME}_${VER_NUM}_${OS}_${ARCH}.tar.gz"
     BASE_URL="https://github.com/${REPO}/releases/download/${VERSION}"
     info "Downloading ${BIN_NAME} ${VERSION} (${OS}/${ARCH})..."
     if curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${TMP_DIR}/${ARCHIVE}"; then
-        if curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt" 2>/dev/null; then
-            EXPECTED="$(grep "  ${ARCHIVE}\$" "${TMP_DIR}/checksums.txt" | awk '{print $1}' | head -n 1 || true)"
-            if [ -n "$EXPECTED" ]; then
-                verify_sha256 "${TMP_DIR}/${ARCHIVE}" "$EXPECTED"
-                info "✓ Verified SHA-256 checksum"
-            fi
+        if ! curl -fsSL "${BASE_URL}/checksums.txt" -o "${TMP_DIR}/checksums.txt"; then
+            error "Failed to download checksums.txt; refusing to install unverified binary."
         fi
+        EXPECTED="$(awk -v f="${ARCHIVE}" '$2 == f || $2 == ("./" f) {print $1; exit}' "${TMP_DIR}/checksums.txt")"
+        if [ -z "$EXPECTED" ]; then
+            error "No SHA-256 checksum entry found for ${ARCHIVE} in checksums.txt; refusing to install."
+        fi
+        verify_sha256 "${TMP_DIR}/${ARCHIVE}" "$EXPECTED"
+        info "✓ Verified SHA-256 checksum"
         tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "${TMP_DIR}"
         mkdir -p "$INSTALL_DIR"
         install -m 0755 "${TMP_DIR}/${BIN_NAME}" "${INSTALL_DIR}/${BIN_NAME}"

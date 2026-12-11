@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"flag"
 	"fmt"
@@ -68,6 +69,9 @@ func runServer(args []string) {
 
 	defaultAddr := envOrDefault("BRIDGE_ADDR", ":7681")
 	defaultToken := os.Getenv("BRIDGE_TOKEN")
+	// Scrub BRIDGE_TOKEN from the process environment immediately so spawned
+	// tmux sessions, shells, git hooks, and tailscale subprocesses never inherit it.
+	_ = os.Unsetenv("BRIDGE_TOKEN")
 	defaultSocket := os.Getenv("TMUX_SOCKET")
 	defaultFSRoots := os.Getenv("BRIDGE_FS_ROOTS")
 
@@ -77,10 +81,17 @@ func runServer(args []string) {
 	socket := fs.String("socket", defaultSocket, "Optional tmux socket name (-L)")
 	tlsCert := fs.String("tls-cert", "", "Path to TLS certificate file (enables HTTPS/WSS when paired with --tls-key)")
 	tlsKey := fs.String("tls-key", "", "Path to TLS private key file")
-	fsRoots := fs.String("fs-root", defaultFSRoots, "Optional comma-separated root directories allowed for /fs and /git endpoints")
-	readOnly := fs.Bool("read-only", false, "Disable file writes and mutating git/tailscale endpoints")
+	fsRoots := fs.String("fs-root", defaultFSRoots, "Optional comma-separated root directories allowed for /fs, /git, and session dirs")
+	readOnly := fs.Bool("read-only", false, "Disable file writes, mutating git/tailscale/session endpoints, and terminal input")
 	allowQueryToken := fs.Bool("allow-query-token", false, "Allow legacy ?token= query parameter authentication")
+	trustProxy := fs.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from loopback reverse proxies for rate limiting")
+	disableFunnel := fs.Bool("disable-funnel", false, "Disallow exposing local ports publicly via Tailscale Funnel")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
+		fs.Usage()
+		os.Exit(2)
+	}
 
 	if (*tlsCert == "") != (*tlsKey == "") {
 		slog.Error("both --tls-cert and --tls-key must be provided together")
@@ -89,6 +100,7 @@ func runServer(args []string) {
 
 	authToken := strings.TrimSpace(defaultToken)
 	if *tokenFile != "" {
+		warnIfInsecureTokenFile(*tokenFile)
 		raw, err := os.ReadFile(*tokenFile)
 		if err != nil {
 			slog.Error("failed to read --token-file", "path", *tokenFile, "err", err)
@@ -102,6 +114,7 @@ func runServer(args []string) {
 	}
 	if authToken == "" {
 		if saved, path, err := readPersistedToken(); err == nil && saved != "" {
+			warnIfInsecureTokenFile(path)
 			authToken = saved
 			slog.Info("loaded persisted bridge token", "path", path)
 		}
@@ -113,7 +126,11 @@ func runServer(args []string) {
 			os.Exit(1)
 		}
 		authToken = generated
-		slog.Info("No BRIDGE_TOKEN or saved token found; generated ephemeral token (run `runnel-bridge init` to persist)", "token", authToken)
+		if isTerminalFile(os.Stderr) {
+			slog.Info("No BRIDGE_TOKEN or saved token found; generated ephemeral token (run `runnel-bridge init` to persist)", "token", authToken)
+		} else {
+			slog.Warn("No BRIDGE_TOKEN or saved token found; generated ephemeral token (omitted from non-TTY logs — run `runnel-bridge init` to persist a token)")
+		}
 	} else if len(authToken) < 24 {
 		slog.Warn("BRIDGE_TOKEN is shorter than 24 characters; consider using a stronger secret")
 	}
@@ -144,6 +161,8 @@ func runServer(args []string) {
 		FSRoots:         allowedRoots,
 		ReadOnly:        *readOnly,
 		AllowQueryToken: *allowQueryToken,
+		TrustProxy:      *trustProxy,
+		DisableFunnel:   *disableFunnel,
 		ListenPort:      parseListenPort(*addr),
 	})
 
@@ -153,11 +172,15 @@ func runServer(args []string) {
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
+		TLSConfig: &tls.Config{
+			MinVersion: tls.VersionTLS12,
+		},
 		BaseContext: func(net.Listener) context.Context {
 			return rootCtx
 		},
 	}
 
+	errCh := make(chan error, 1)
 	go func() {
 		slog.Info("runnel-bridge listening", "version", buildVersion, "addr", *addr, "tls", useTLS, "read_only", *readOnly)
 		var err error
@@ -167,14 +190,21 @@ func runServer(args []string) {
 			err = httpServer.ListenAndServe()
 		}
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			slog.Error("server error", "err", err)
-			os.Exit(1)
+			errCh <- err
 		}
 	}()
 
 	stop := make(chan os.Signal, 1)
 	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
-	<-stop
+	defer signal.Stop(stop)
+
+	select {
+	case err := <-errCh:
+		slog.Error("server error", "err", err)
+		rootCancel()
+		os.Exit(1)
+	case <-stop:
+	}
 
 	slog.Info("shutting down runnel-bridge...")
 	// Cancel rootCtx first so active hijacked WebSockets unwind, kill child PTYs,
@@ -183,8 +213,28 @@ func runServer(args []string) {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_ = httpServer.Shutdown(shutdownCtx)
+	if err := httpServer.Shutdown(shutdownCtx); err != nil {
+		slog.Warn("http server shutdown error", "err", err)
+	}
 	srv.WaitActiveConnections(shutdownCtx)
+}
+
+func warnIfInsecureTokenFile(path string) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		slog.Warn("token file has overly permissive permissions; run `chmod 600` to protect it", "path", path, "mode", fmt.Sprintf("%04o", info.Mode().Perm()))
+	}
+}
+
+func isTerminalFile(f *os.File) bool {
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func envOrDefault(key, fallback string) string {

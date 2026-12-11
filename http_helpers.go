@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 	"unicode/utf8"
 )
 
@@ -20,6 +21,8 @@ var (
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
 }
@@ -46,6 +49,9 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 		return dst, true
 	}
 
+	// Guard against slowloris request bodies while leaving WebSocket upgrades unaffected.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(30 * time.Second))
+
 	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxBytes))
 	if err := dec.Decode(&dst); err != nil {
 		if allowEmpty && errors.Is(err, io.EOF) {
@@ -56,6 +62,10 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request, maxBytes int6
 			writeJSONError(w, http.StatusRequestEntityTooLarge, "request body too large")
 			return dst, false
 		}
+		writeJSONError(w, http.StatusBadRequest, "invalid json body")
+		return dst, false
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
 		writeJSONError(w, http.StatusBadRequest, "invalid json body")
 		return dst, false
 	}
@@ -113,7 +123,27 @@ func resolvePath(rawPath, home string) string {
 	if strings.HasPrefix(rawPath, "~/") && home != "" {
 		return filepath.Clean(filepath.Join(home, rawPath[2:]))
 	}
-	return filepath.Clean(rawPath)
+	clean := filepath.Clean(rawPath)
+	if !filepath.IsAbs(clean) {
+		if abs, err := filepath.Abs(clean); err == nil {
+			return abs
+		}
+	}
+	return clean
+}
+
+// cleanSubprocessEnv returns os.Environ() with sensitive bridge secrets stripped
+// and any extra KEY=VAL entries appended.
+func cleanSubprocessEnv(extra ...string) []string {
+	raw := os.Environ()
+	env := make([]string, 0, len(raw)+len(extra))
+	for _, kv := range raw {
+		if strings.HasPrefix(kv, "BRIDGE_TOKEN=") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, extra...)
 }
 
 func isBinaryContent(data []byte) bool {

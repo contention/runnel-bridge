@@ -63,6 +63,7 @@ func ensurePersistedToken(override string, rotate bool) (token string, path stri
 		if existing, readErr := os.ReadFile(path); readErr == nil {
 			trimmed := strings.TrimSpace(string(existing))
 			if trimmed != "" {
+				warnIfInsecureTokenFile(path)
 				return trimmed, path, false, nil
 			}
 		}
@@ -71,8 +72,12 @@ func ensurePersistedToken(override string, rotate bool) (token string, path stri
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", path, false, fmt.Errorf("create config dir %s: %w", dir, err)
 	}
+	_ = os.Chmod(dir, 0o700)
 
-	tok := strings.TrimSpace(override)
+	tok := ""
+	if !rotate {
+		tok = strings.TrimSpace(override)
+	}
 	if tok == "" {
 		generated, genErr := generateToken()
 		if genErr != nil {
@@ -99,6 +104,10 @@ func ensurePersistedToken(override string, rotate bool) (token string, path stri
 		return "", path, false, err
 	}
 	if _, err := tmpFile.WriteString(tok + "\n"); err != nil {
+		_ = tmpFile.Close()
+		return "", path, false, err
+	}
+	if err := tmpFile.Sync(); err != nil {
 		_ = tmpFile.Close()
 		return "", path, false, err
 	}
@@ -148,7 +157,7 @@ func detectPairingHost(ctx context.Context, addr string) string {
 	// 1. Prefer Tailscale MagicDNS short machine name (e.g. macmini:7681),
 	//    falling back to Tailscale IPv4 if DNSName is unavailable.
 	ts := NewTailscaleClient()
-	status := ts.Status(ctx)
+	status := ts.HostInfo(ctx)
 	if status.Running {
 		if short := shortMagicDNSName(status.DNSName); short != "" {
 			return fmt.Sprintf("%s:%d", short, port)
@@ -231,6 +240,10 @@ func runInitCommand(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
 
 	token, tokenPath, created, err := ensurePersistedToken(os.Getenv("BRIDGE_TOKEN"), *rotate)
 	if err != nil {
@@ -294,6 +307,10 @@ func runPairCommand(args []string) int {
 	hostOverride := fs.String("host", "", "Override advertised host:port")
 	noQR := fs.Bool("no-qr", false, "Print pairing URI without QR code")
 	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n", fs.Arg(0))
 		return 2
 	}
 
@@ -405,6 +422,23 @@ WantedBy=default.target
 `, execStart)
 }
 
+func validateServiceSpec(spec serviceSpec) error {
+	fields := map[string]string{
+		"binary path": spec.BinaryPath,
+		"token file":  spec.TokenFile,
+		"addr":        spec.Addr,
+		"socket":      spec.Socket,
+		"fs-root":     spec.FSRoots,
+		"log path":    spec.LogPath,
+	}
+	for name, val := range fields {
+		if strings.ContainsAny(val, "\r\n\x00") {
+			return fmt.Errorf("invalid %s: must not contain control characters", name)
+		}
+	}
+	return nil
+}
+
 func xmlEscape(s string) string {
 	r := strings.NewReplacer(
 		"&", "&amp;",
@@ -417,10 +451,14 @@ func xmlEscape(s string) string {
 }
 
 func systemdQuote(s string) string {
-	if !strings.ContainsAny(s, " \t\"'\\") {
-		return s
+	// Reject control chars defensively and escape '%' as '%%' so systemd does not
+	// expand specifiers inside paths or flags.
+	clean := strings.NewReplacer("\r", "", "\n", "", "\x00", "").Replace(s)
+	escaped := strings.ReplaceAll(clean, "%", "%%")
+	if !strings.ContainsAny(escaped, " \t\"'\\") {
+		return escaped
 	}
-	escaped := strings.ReplaceAll(s, `\`, `\\`)
+	escaped = strings.ReplaceAll(escaped, `\`, `\\`)
 	escaped = strings.ReplaceAll(escaped, `"`, `\"`)
 	return `"` + escaped + `"`
 }
@@ -470,6 +508,10 @@ func serviceInstall(args []string) int {
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n", fs.Arg(0))
+		return 2
+	}
 
 	exePath, err := os.Executable()
 	if err != nil {
@@ -504,6 +546,10 @@ func serviceInstall(args []string) int {
 		ReadOnly:   *readOnly,
 		LogPath:    filepath.Join(home, "Library", "Logs", "runnel-bridge.log"),
 	}
+	if err := validateServiceSpec(spec); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
 
 	switch runtime.GOOS {
 	case "darwin":
@@ -524,6 +570,16 @@ func systemdUserUnitPath(home string) string {
 	return filepath.Join(home, ".config", "systemd", "user", systemdUnitName)
 }
 
+const defaultServiceCmdTimeout = 15 * time.Second
+
+func runServiceCmd(name string, args ...string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultServiceCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = cleanSubprocessEnv()
+	return cmd.CombinedOutput()
+}
+
 func installLaunchAgent(home string, spec serviceSpec) int {
 	plistPath := launchAgentPlistPath(home)
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
@@ -534,6 +590,11 @@ func installLaunchAgent(home string, spec serviceSpec) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
+	// Pre-create log file with 0600 permissions so logs are private to the owning user.
+	if logFile, err := os.OpenFile(spec.LogPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
+		_ = logFile.Chmod(0o600)
+		_ = logFile.Close()
+	}
 
 	content := renderLaunchAgentPlist(spec)
 	if err := os.WriteFile(plistPath, []byte(content), 0o644); err != nil {
@@ -543,8 +604,8 @@ func installLaunchAgent(home string, spec serviceSpec) int {
 
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	// Bootout any previous copy (ignore errors if not loaded).
-	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-	if out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
+	_, _ = runServiceCmd("launchctl", "bootout", domain, plistPath)
+	if out, err := runServiceCmd("launchctl", "bootstrap", domain, plistPath); err != nil {
 		fmt.Fprintf(os.Stderr, "error: launchctl bootstrap failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		return 1
 	}
@@ -568,11 +629,11 @@ func installSystemdUserUnit(home string, spec serviceSpec) int {
 		return 1
 	}
 
-	if out, err := exec.Command("systemctl", "--user", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := runServiceCmd("systemctl", "--user", "daemon-reload"); err != nil {
 		fmt.Fprintf(os.Stderr, "error: systemctl --user daemon-reload failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		return 1
 	}
-	if out, err := exec.Command("systemctl", "--user", "enable", "--now", systemdUnitName).CombinedOutput(); err != nil {
+	if out, err := runServiceCmd("systemctl", "--user", "enable", "--now", systemdUnitName); err != nil {
 		fmt.Fprintf(os.Stderr, "error: systemctl --user enable --now failed: %v\n%s\n", err, strings.TrimSpace(string(out)))
 		return 1
 	}
@@ -593,7 +654,7 @@ func serviceUninstall() int {
 	case "darwin":
 		plistPath := launchAgentPlistPath(home)
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
+		_, _ = runServiceCmd("launchctl", "bootout", domain, plistPath)
 		if err := os.Remove(plistPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "error: remove plist: %v\n", err)
 			return 1
@@ -602,12 +663,12 @@ func serviceUninstall() int {
 		return 0
 	case "linux":
 		unitPath := systemdUserUnitPath(home)
-		_ = exec.Command("systemctl", "--user", "disable", "--now", systemdUnitName).Run()
+		_, _ = runServiceCmd("systemctl", "--user", "disable", "--now", systemdUnitName)
 		if err := os.Remove(unitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 			fmt.Fprintf(os.Stderr, "error: remove unit: %v\n", err)
 			return 1
 		}
-		_ = exec.Command("systemctl", "--user", "daemon-reload").Run()
+		_, _ = runServiceCmd("systemctl", "--user", "daemon-reload")
 		fmt.Println("✓ Stopped and removed systemd user service.")
 		return 0
 	default:
@@ -617,14 +678,18 @@ func serviceUninstall() int {
 }
 
 func serviceStart() int {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		plistPath := launchAgentPlistPath(home)
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		if out, err := exec.Command("launchctl", "bootstrap", domain, plistPath).CombinedOutput(); err != nil {
+		if out, err := runServiceCmd("launchctl", "bootstrap", domain, plistPath); err != nil {
 			// If already bootstrapped, kickstart it.
-			if out2, err2 := exec.Command("launchctl", "kickstart", "-k", domain+"/"+launchAgentLabel).CombinedOutput(); err2 != nil {
+			if out2, err2 := runServiceCmd("launchctl", "kickstart", "-k", domain+"/"+launchAgentLabel); err2 != nil {
 				fmt.Fprintf(os.Stderr, "error: %v\n%s\n%s\n", err2, string(out), string(out2))
 				return 1
 			}
@@ -632,7 +697,7 @@ func serviceStart() int {
 		fmt.Println("✓ Started runnel-bridge service.")
 		return 0
 	case "linux":
-		if out, err := exec.Command("systemctl", "--user", "start", systemdUnitName).CombinedOutput(); err != nil {
+		if out, err := runServiceCmd("systemctl", "--user", "start", systemdUnitName); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
@@ -645,19 +710,23 @@ func serviceStart() int {
 }
 
 func serviceStop() int {
-	home, _ := os.UserHomeDir()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
 	switch runtime.GOOS {
 	case "darwin":
 		plistPath := launchAgentPlistPath(home)
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		if out, err := exec.Command("launchctl", "bootout", domain, plistPath).CombinedOutput(); err != nil {
+		if out, err := runServiceCmd("launchctl", "bootout", domain, plistPath); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
 		fmt.Println("✓ Stopped runnel-bridge service.")
 		return 0
 	case "linux":
-		if out, err := exec.Command("systemctl", "--user", "stop", systemdUnitName).CombinedOutput(); err != nil {
+		if out, err := runServiceCmd("systemctl", "--user", "stop", systemdUnitName); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
@@ -673,8 +742,7 @@ func serviceStatus() int {
 	switch runtime.GOOS {
 	case "darwin":
 		target := fmt.Sprintf("gui/%d/%s", os.Getuid(), launchAgentLabel)
-		cmd := exec.Command("launchctl", "print", target)
-		out, err := cmd.CombinedOutput()
+		out, err := runServiceCmd("launchctl", "print", target)
 		if err != nil {
 			fmt.Println("runnel-bridge service is not running.")
 			return 1
@@ -687,7 +755,10 @@ func serviceStatus() int {
 		}
 		return 0
 	case "linux":
-		cmd := exec.Command("systemctl", "--user", "status", "--no-pager", systemdUnitName)
+		ctx, cancel := context.WithTimeout(context.Background(), defaultServiceCmdTimeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, "systemctl", "--user", "status", "--no-pager", systemdUnitName)
+		cmd.Env = cleanSubprocessEnv()
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
 		if err := cmd.Run(); err != nil {

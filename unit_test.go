@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,8 +10,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -105,6 +109,11 @@ func TestUnitSafeRepoFileSecurity(t *testing.T) {
 		".git",
 		".git/config",
 		".git/HEAD",
+		".GIT",
+		".GIT/config",
+		".Git/HEAD",
+		"sub/.git/config",
+		"sub/.GIT/HEAD",
 		"sub/../../outside.txt",
 		"escape_dir",
 		"escape_dir/secret.txt",
@@ -325,10 +334,19 @@ func TestUnitValidationHelpers(t *testing.T) {
 	if !isValidBranchName("feat/audit-fixes") {
 		t.Fatalf("valid branch name rejected")
 	}
-	if !isSameHostOrigin("https://mac.ts.net:7681", "mac.ts.net:7681") {
-		t.Fatalf("expected same-host origin to pass")
+	if !isSameHostOrigin("https://mac.ts.net:7681", "mac.ts.net:7681", true) {
+		t.Fatalf("expected same-host https origin to pass")
 	}
-	if isSameHostOrigin("https://evil.example.com", "mac.ts.net:7681") {
+	if isSameHostOrigin("http://mac.ts.net:7681", "mac.ts.net:7681", true) {
+		t.Fatalf("expected http origin to be rejected when TLS is required")
+	}
+	if !isSameHostOrigin("http://mac.ts.net:7681", "mac.ts.net:7681", false) {
+		t.Fatalf("expected same-host http origin to pass without TLS")
+	}
+	if isSameHostOrigin("javascript://mac.ts.net:7681", "mac.ts.net:7681", false) {
+		t.Fatalf("expected non-http scheme origin to be rejected")
+	}
+	if isSameHostOrigin("https://evil.example.com", "mac.ts.net:7681", false) {
 		t.Fatalf("expected cross-host origin to be rejected")
 	}
 }
@@ -489,5 +507,342 @@ To github.com:contention/runnel.git
 	summary, _ = summarizeGitSyncOutput(false, "Already up to date.")
 	if summary != "Already up to date" {
 		t.Fatalf("unexpected pull up-to-date summary: %q", summary)
+	}
+}
+
+func TestUnitGitLiteralPathspecsEmptyDiffAndTabSubjects(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	repo := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Test Author")
+	mustGit("config", "user.email", "test@example.com")
+
+	tracked := filepath.Join(repo, "keep.txt")
+	if err := os.WriteFile(tracked, []byte("original\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "keep.txt")
+	mustGit("commit", "-m", "subject\twith\ttabs")
+
+	// Modify tracked file and create untracked files (including an empty file).
+	if err := os.WriteFile(tracked, []byte("modified\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	untracked := filepath.Join(repo, "untracked.txt")
+	if err := os.WriteFile(untracked, []byte("keep-untracked\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	emptyFile := filepath.Join(repo, "empty.txt")
+	if err := os.WriteFile(emptyFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "unit-test-token-value-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	doReq := func(method, target string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Wildcards and Git magic pathspecs must NOT wipe untracked or tracked files.
+	for _, spec := range []string{"*", ":(glob)*"} {
+		_ = doReq(http.MethodPost, "/git/discard", gitDiscardRequest{Path: repo, File: spec, Untracked: true})
+		_ = doReq(http.MethodPost, "/git/discard", gitDiscardRequest{Path: repo, File: spec, Untracked: false})
+	}
+	if _, err := os.Stat(untracked); err != nil {
+		t.Fatalf("untracked file should not be deleted by pathspec wildcard/magic: %v", err)
+	}
+	rawKeep, err := os.ReadFile(tracked)
+	if err != nil || string(rawKeep) != "modified\n" {
+		t.Fatalf("tracked file should not be reverted by pathspec wildcard/magic; got %q err=%v", string(rawKeep), err)
+	}
+
+	// 2. Empty untracked file diff should not synthesize a fake '+' line.
+	rec := doReq(http.MethodGet, "/git/diff?path="+url.QueryEscape(repo)+"&file=empty.txt&untracked=1", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for empty untracked diff, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var diffResp GitDiffResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &diffResp); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(diffResp.Diff, "@@ -0,0 +1,1 @@") {
+		t.Fatalf("empty untracked file should not generate a phantom hunk: %q", diffResp.Diff)
+	}
+
+	// 3. Commit subject containing literal tabs parses cleanly in /git/status and /git/branches.
+	rec = doReq(http.MethodGet, "/git/status?path="+url.QueryEscape(repo), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /git/status, got %d", rec.Code)
+	}
+	var stResp GitStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatal(err)
+	}
+	if len(stResp.RecentCommits) != 1 || stResp.RecentCommits[0].Subject != "subject\twith\ttabs" || stResp.RecentCommits[0].Author != "Test Author" {
+		t.Fatalf("unexpected commit parse with tabs: %+v", stResp.RecentCommits)
+	}
+}
+
+func TestUnitFSConflictOnDeleteTrailingJSONAndHeaders(t *testing.T) {
+	tmp := t.TempDir()
+	deletedPath := filepath.Join(tmp, "gone.txt")
+
+	const token = "unit-test-token-value-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token, ServerConfig{FSRoots: []string{tmp}})
+	handler := srv.Handler()
+
+	// 1. PUT with ExpectedSHA256 when file no longer exists must return 409 Conflict.
+	body, _ := json.Marshal(FileWriteRequest{
+		Path:           deletedPath,
+		Content:        "recreated",
+		ExpectedSHA256: "deadbeef",
+		Force:          false,
+	})
+	req := httptest.NewRequest(http.MethodPut, "/fs/file", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 when file was deleted on disk, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("expected security headers on JSON response, got %v", rec.Header())
+	}
+
+	// 2. Trailing JSON garbage must be rejected with 400.
+	badBody := strings.NewReader(`{"path":"` + filepath.ToSlash(deletedPath) + `","content":"ok"} {"extra":1}`)
+	req = httptest.NewRequest(http.MethodPut, "/fs/file", badBody)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on trailing JSON garbage, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestUnitAuthRateLimitCapAndTrustProxy(t *testing.T) {
+	// 1. Rate limiter enforces maxEntries cap.
+	limiter := newAuthRateLimiter()
+	limiter.maxEntries = 5
+	now := time.Now()
+	for i := 0; i < 20; i++ {
+		limiter.recordFailure("10.0.0."+strconv.Itoa(i), now.Add(time.Duration(i)*time.Millisecond))
+	}
+	if len(limiter.entries) > 5 {
+		t.Fatalf("expected rate limiter entries to stay <= 5, got %d", len(limiter.entries))
+	}
+
+	// 2. TrustProxy extracts X-Forwarded-For only when RemoteAddr is loopback.
+	const token = "super-long-secret-token-for-proxy-test-1234"
+	srv := NewServer(NewTmuxClient("unused"), token, ServerConfig{TrustProxy: true})
+	handler := srv.Handler()
+
+	// Lock out proxied client 203.0.113.10 via 127.0.0.1.
+	for i := 0; i < authMaxFailures; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/fs/dirs", nil)
+		req.RemoteAddr = "127.0.0.1:4444"
+		req.Header.Set("X-Forwarded-For", "203.0.113.10")
+		req.Header.Set("Authorization", "Bearer wrong")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401, got %d", rec.Code)
+		}
+	}
+
+	// Proxied client 203.0.113.10 is blocked (with Retry-After), while 203.0.113.20 is NOT blocked.
+	req := httptest.NewRequest(http.MethodGet, "/fs/dirs", nil)
+	req.RemoteAddr = "127.0.0.1:4445"
+	req.Header.Set("X-Forwarded-For", "203.0.113.10")
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for locked-out proxied client, got %d", rec.Code)
+	}
+	if ra, err := strconv.Atoi(rec.Header().Get("Retry-After")); err != nil || ra < 1 || ra > 60 {
+		t.Fatalf("expected valid Retry-After header, got %q", rec.Header().Get("Retry-After"))
+	}
+
+	tmpDir := t.TempDir()
+	req2 := httptest.NewRequest(http.MethodGet, "/fs/dirs?path="+url.QueryEscape(tmpDir), nil)
+	req2.RemoteAddr = "127.0.0.1:4446"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.20")
+	req2.Header.Set("Authorization", "Bearer "+token)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected second proxied client not to be locked out, got %d", rec2.Code)
+	}
+
+	// Non-loopback peer cannot spoof X-Forwarded-For.
+	nonLoopbackReq := httptest.NewRequest(http.MethodGet, "/fs/dirs", nil)
+	nonLoopbackReq.RemoteAddr = "198.51.100.5:1234"
+	nonLoopbackReq.Header.Set("X-Forwarded-For", "203.0.113.99")
+	if got := clientIP(nonLoopbackReq, true); got != "198.51.100.5" {
+		t.Fatalf("expected non-loopback peer IP to ignore X-Forwarded-For, got %q", got)
+	}
+}
+
+func TestUnitReadOnlyFSRootOnSessionsAndCleanEnv(t *testing.T) {
+	const token = "unit-test-token-value-1234567890"
+	allowed := t.TempDir()
+	outside := t.TempDir()
+
+	// 1. Read-only mode blocks session mutations.
+	roSrv := NewServer(NewTmuxClient("unused"), token, ServerConfig{ReadOnly: true})
+	roHandler := roSrv.Handler()
+	for _, tc := range []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/sessions", `{"name":"dev"}`},
+		{http.MethodPatch, "/sessions/dev", `{"name":"work"}`},
+		{http.MethodDelete, "/sessions/dev", ``},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		roHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s %s in read-only mode, got %d", tc.method, tc.path, rec.Code)
+		}
+	}
+
+	// 2. --fs-root blocks session dir outside allowed roots.
+	jailSrv := NewServer(NewTmuxClient("unused"), token, ServerConfig{FSRoots: []string{allowed}})
+	jailHandler := jailSrv.Handler()
+	createBody, _ := json.Marshal(createSessionRequest{Name: "dev", Dir: outside})
+	req := httptest.NewRequest(http.MethodPost, "/sessions", bytes.NewReader(createBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	jailHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 creating session with dir outside --fs-root, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	patchBody, _ := json.Marshal(map[string]string{"dir": outside})
+	req = httptest.NewRequest(http.MethodPatch, "/sessions/dev", bytes.NewReader(patchBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec = httptest.NewRecorder()
+	jailHandler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 updating session with dir outside --fs-root, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. cleanSubprocessEnv strips BRIDGE_TOKEN while preserving extra vars.
+	t.Setenv("BRIDGE_TOKEN", "super-secret-value")
+	env := cleanSubprocessEnv("EXTRA_KEY=1")
+	foundExtra := false
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "BRIDGE_TOKEN=") {
+			t.Fatalf("cleanSubprocessEnv leaked BRIDGE_TOKEN")
+		}
+		if kv == "EXTRA_KEY=1" {
+			foundExtra = true
+		}
+	}
+	if !foundExtra {
+		t.Fatalf("expected EXTRA_KEY=1 in cleaned env")
+	}
+}
+
+func TestUnitConcurrentEvictAndStatusStateRaces(t *testing.T) {
+	srv := NewServer(&TmuxClient{Binary: "nonexistent-tmux-binary-xyz"}, "token-12345678901234567890")
+
+	// 1. Stress concurrent evictClientSession + setPTY + cleanupPTY (checks PERF-1 under -race).
+	var wg sync.WaitGroup
+	for i := 0; i < 24; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithCancel(context.Background())
+			as := &attachSession{
+				server:   srv,
+				clientID: "iphone-1",
+				ctx:      ctx,
+				cancel:   cancel,
+				done:     make(chan struct{}),
+			}
+			srv.evictClientSession("iphone-1", as)
+			// Simulate PTY init racing with eviction from another goroutine.
+			f, err := os.CreateTemp(t.TempDir(), "fake-pty-*")
+			if err == nil {
+				if !as.setPTY(nil, f, "/dev/ttys000") {
+					// Already evicted; setPTY closed f.
+				}
+			}
+			as.cleanupPTY()
+			close(as.done)
+			srv.unregisterClientSession("iphone-1", as)
+		}()
+	}
+	wg.Wait()
+
+	// 2. Stress concurrent acquireHiddenStatus + releaseHiddenStatus (checks PERF-2 under -race).
+	for i := 0; i < 20; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+			defer cancel()
+			srv.acquireHiddenStatus(ctx, "$0")
+			srv.releaseHiddenStatus("$0")
+		}()
+	}
+	wg.Wait()
+
+	srv.statusMu.Lock()
+	remaining := len(srv.statusSaves)
+	srv.statusMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("expected statusSaves to be cleaned up to 0 entries, got %d", remaining)
+	}
+}
+
+func TestUnitCheckTmuxCachedNegativeAndConcurrent(t *testing.T) {
+	srv := NewServer(&TmuxClient{Binary: "nonexistent-tmux-binary-xyz"}, "token-12345678901234567890")
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ok, _ := srv.checkTmuxCached(context.Background())
+			if ok {
+				t.Errorf("expected tmux_available=false for missing binary")
+			}
+		}()
+	}
+	wg.Wait()
+
+	srv.tmuxCheckMu.Lock()
+	checkedAt := srv.tmuxCheckedAt
+	srv.tmuxCheckMu.Unlock()
+	if checkedAt.IsZero() {
+		t.Fatalf("expected negative tmux check timestamp to be cached")
 	}
 }

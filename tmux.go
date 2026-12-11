@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -28,7 +27,12 @@ var (
 	validWindowIDRe    = regexp.MustCompile(`^@[0-9]+$`)
 )
 
-const defaultTmuxCmdTimeout = 10 * time.Second
+const (
+	defaultTmuxCmdTimeout     = 10 * time.Second
+	defaultTmuxMaxOutputBytes = 256 * 1024
+	scrollbackMaxOutputBytes  = 4 * 1024 * 1024
+	tmuxFieldSep              = "\x1f"
+)
 
 func isValidSessionName(name string) bool {
 	if !validSessionNameRe.MatchString(name) {
@@ -113,15 +117,21 @@ func (c *TmuxClient) CheckAvailable(ctx context.Context) (available bool, versio
 }
 
 func (c *TmuxClient) run(ctx context.Context, args ...string) (string, string, error) {
+	return c.runLimited(ctx, defaultTmuxMaxOutputBytes, args...)
+}
+
+func (c *TmuxClient) runLimited(ctx context.Context, maxOut int, args ...string) (string, string, error) {
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, defaultTmuxCmdTimeout)
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, c.Binary, c.baseArgs(args...)...)
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Env = cleanSubprocessEnv()
+	stdout := newLimitedBuffer(maxOut)
+	stderr := newLimitedBuffer(64 * 1024)
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 	err := cmd.Run()
 	if err != nil && errors.Is(err, exec.ErrNotFound) {
 		return stdout.String(), stderr.String(), ErrTmuxNotInstalled
@@ -130,19 +140,24 @@ func (c *TmuxClient) run(ctx context.Context, args ...string) (string, string, e
 }
 
 // AttachCommand builds the exec.Cmd used to attach a PTY to a tmux session.
-func (c *TmuxClient) AttachCommand(ctx context.Context, sessionRef string) (*exec.Cmd, error) {
+func (c *TmuxClient) AttachCommand(ctx context.Context, sessionRef string, readOnly bool) (*exec.Cmd, error) {
 	target, err := sessionTarget(sessionRef)
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.CommandContext(ctx, c.Binary, c.baseArgs("attach-session", "-t", target)...)
+	args := []string{"attach-session"}
+	if readOnly {
+		args = append(args, "-r")
+	}
+	args = append(args, "-t", target)
+	cmd := exec.CommandContext(ctx, c.Binary, c.baseArgs(args...)...)
 	return cmd, nil
 }
 
 // ListSessions returns all active tmux sessions. If no tmux server is running,
 // it returns an empty slice and nil error.
 func (c *TmuxClient) ListSessions(ctx context.Context) ([]Session, error) {
-	const format = "#{session_name}\t#{session_windows}\t#{session_attached}\t#{session_created}\t#{session_activity}\t#{@default_dir}"
+	const format = "#{session_name}" + tmuxFieldSep + "#{session_windows}" + tmuxFieldSep + "#{session_attached}" + tmuxFieldSep + "#{session_created}" + tmuxFieldSep + "#{session_activity}" + tmuxFieldSep + "#{@default_dir}"
 	out, stderr, err := c.run(ctx, "list-sessions", "-F", format)
 	if err != nil {
 		if isNoServerError(stderr) {
@@ -153,7 +168,7 @@ func (c *TmuxClient) ListSessions(ctx context.Context) ([]Session, error) {
 
 	sessions := make([]Session, 0)
 	for _, line := range splitNonEmptyLines(out) {
-		parts := strings.Split(line, "\t")
+		parts := strings.Split(line, tmuxFieldSep)
 		if len(parts) < 5 {
 			continue
 		}
@@ -195,7 +210,8 @@ func (c *TmuxClient) HasSession(ctx context.Context, name string) (bool, error) 
 
 // NewSession creates a new detached tmux session. If name is empty, tmux assigns one.
 func (c *TmuxClient) NewSession(ctx context.Context, name, startDir string) (Session, error) {
-	args := []string{"new-session", "-d", "-P", "-F", "#{session_name}"}
+	const format = "#{session_id}" + tmuxFieldSep + "#{session_name}" + tmuxFieldSep + "#{session_windows}" + tmuxFieldSep + "#{session_attached}" + tmuxFieldSep + "#{session_created}" + tmuxFieldSep + "#{session_activity}"
+	args := []string{"new-session", "-d", "-P", "-F", format}
 	if name != "" {
 		if !isValidSessionName(name) {
 			return Session{}, ErrInvalidName
@@ -220,18 +236,36 @@ func (c *TmuxClient) NewSession(ctx context.Context, name, startDir string) (Ses
 		return Session{}, fmt.Errorf("tmux new-session: %s: %w", strings.TrimSpace(stderr), err)
 	}
 
+	parts := strings.Split(strings.TrimSpace(out), tmuxFieldSep)
+	if len(parts) >= 6 {
+		sessionID := parts[0]
+		windows, _ := strconv.Atoi(parts[2])
+		if windows < 1 {
+			windows = 1
+		}
+		attached, _ := strconv.Atoi(parts[3])
+		created, _ := strconv.ParseInt(parts[4], 10, 64)
+		activity, _ := strconv.ParseInt(parts[5], 10, 64)
+		if cleanDir != "" {
+			ref := parts[1]
+			if validSessionIDRe.MatchString(sessionID) {
+				ref = sessionID
+			}
+			_ = c.SetSessionDir(ctx, ref, cleanDir)
+		}
+		return Session{
+			Name:     parts[1],
+			Windows:  windows,
+			Attached: attached,
+			Created:  created,
+			Activity: activity,
+			Dir:      cleanDir,
+		}, nil
+	}
+
 	createdName := strings.TrimSpace(out)
 	if cleanDir != "" {
 		_ = c.SetSessionDir(ctx, createdName, cleanDir)
-	}
-	sessions, err := c.ListSessions(ctx)
-	if err != nil {
-		return Session{Name: createdName, Windows: 1, Dir: cleanDir}, nil
-	}
-	for _, s := range sessions {
-		if s.Name == createdName {
-			return s, nil
-		}
 	}
 	return Session{Name: createdName, Windows: 1, Dir: cleanDir}, nil
 }
@@ -391,24 +425,32 @@ func (c *TmuxClient) KillSession(ctx context.Context, name string) error {
 // GetSessionSnapshot returns the session's current name, @default_dir, and window list
 // using a single tmux list-windows subprocess call.
 func (c *TmuxClient) GetSessionSnapshot(ctx context.Context, sessionRef string) (SessionSnapshot, error) {
+	snap, _, _, err := c.getSessionSnapshotIfChanged(ctx, sessionRef, "")
+	return snap, err
+}
+
+func (c *TmuxClient) getSessionSnapshotIfChanged(ctx context.Context, sessionRef, prevRaw string) (SessionSnapshot, string, bool, error) {
 	target, err := sessionTarget(sessionRef)
 	if err != nil {
-		return SessionSnapshot{}, err
+		return SessionSnapshot{}, "", false, err
 	}
-	const format = "#{session_name}\t#{@default_dir}\t#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_zoomed_flag}\t#{window_name}"
+	const format = "#{session_name}" + tmuxFieldSep + "#{@default_dir}" + tmuxFieldSep + "#{window_id}" + tmuxFieldSep + "#{window_index}" + tmuxFieldSep + "#{window_active}" + tmuxFieldSep + "#{window_panes}" + tmuxFieldSep + "#{window_zoomed_flag}" + tmuxFieldSep + "#{window_name}"
 	out, stderr, err := c.run(ctx, "list-windows", "-t", target, "-F", format)
 	if err != nil {
 		if isNoServerError(stderr) || isNotFoundError(stderr) {
-			return SessionSnapshot{}, ErrSessionNotFound
+			return SessionSnapshot{}, "", false, ErrSessionNotFound
 		}
-		return SessionSnapshot{}, fmt.Errorf("tmux list-windows: %s: %w", strings.TrimSpace(stderr), err)
+		return SessionSnapshot{}, "", false, fmt.Errorf("tmux list-windows: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	if prevRaw != "" && out == prevRaw {
+		return SessionSnapshot{}, out, false, nil
 	}
 
 	snap := SessionSnapshot{
 		Windows: make([]Window, 0),
 	}
 	for _, line := range splitNonEmptyLines(out) {
-		parts := strings.SplitN(line, "\t", 8)
+		parts := strings.SplitN(line, tmuxFieldSep, 8)
 		if len(parts) != 8 {
 			continue
 		}
@@ -430,7 +472,32 @@ func (c *TmuxClient) GetSessionSnapshot(ctx context.Context, sessionRef string) 
 			Name:   parts[7],
 		})
 	}
-	return snap, nil
+	return snap, out, true, nil
+}
+
+// verifyWindowInSession ensures that a global tmux window ID ("@N") belongs to sessionRef
+// so attached clients cannot target windows in unrelated tmux sessions.
+func (c *TmuxClient) verifyWindowInSession(ctx context.Context, sessionRef, windowID string) error {
+	if !validWindowIDRe.MatchString(windowID) {
+		return ErrInvalidName
+	}
+	target, err := sessionTarget(sessionRef)
+	if err != nil {
+		return err
+	}
+	out, stderr, err := c.run(ctx, "list-windows", "-t", target, "-F", "#{window_id}")
+	if err != nil {
+		if isNoServerError(stderr) || isNotFoundError(stderr) {
+			return ErrSessionNotFound
+		}
+		return fmt.Errorf("tmux list-windows: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	for _, line := range splitNonEmptyLines(out) {
+		if strings.TrimSpace(line) == windowID {
+			return nil
+		}
+	}
+	return errors.New("window not found in session")
 }
 
 // ListWindows returns all windows in the given session (name or "$id") ordered by tmux index.
@@ -444,6 +511,11 @@ func (c *TmuxClient) ListWindows(ctx context.Context, sessionRef string) ([]Wind
 
 // SelectWindow switches the active window in a session by window ID (e.g. "@1") or index.
 func (c *TmuxClient) SelectWindow(ctx context.Context, sessionRef, windowID string, index *int) error {
+	if windowID != "" {
+		if err := c.verifyWindowInSession(ctx, sessionRef, windowID); err != nil {
+			return err
+		}
+	}
 	target, err := windowTarget(sessionRef, windowID, index)
 	if err != nil {
 		return err
@@ -486,6 +558,11 @@ func (c *TmuxClient) NewWindow(ctx context.Context, sessionRef, name string) err
 
 // CloseWindow kills a window in the session by ID or index.
 func (c *TmuxClient) CloseWindow(ctx context.Context, sessionRef, windowID string, index *int) error {
+	if windowID != "" {
+		if err := c.verifyWindowInSession(ctx, sessionRef, windowID); err != nil {
+			return err
+		}
+	}
 	target, err := windowTarget(sessionRef, windowID, index)
 	if err != nil {
 		return err
@@ -534,7 +611,7 @@ func (c *TmuxClient) CaptureScrollback(ctx context.Context, sessionRef string, m
 		if hist < maxLines {
 			maxLines = hist
 		}
-		out, capErr, err := c.run(ctx, "capture-pane", "-p", "-e", "-t", target, "-S", fmt.Sprintf("-%d", maxLines))
+		out, capErr, err := c.runLimited(ctx, scrollbackMaxOutputBytes, "capture-pane", "-p", "-e", "-t", target, "-S", fmt.Sprintf("-%d", maxLines))
 		if err != nil {
 			return ScrollbackSnapshot{}, fmt.Errorf("tmux capture-pane: %s: %w", strings.TrimSpace(capErr), err)
 		}
@@ -637,6 +714,55 @@ func (c *TmuxClient) ClearWindowLocalSizeOverride(ctx context.Context, sessionRe
 	return nil
 }
 
+// SetSessionAttachOptions hides the status bar, enables `window-size latest`, and clears
+// any active window-local size override in a single chained tmux invocation.
+func (c *TmuxClient) SetSessionAttachOptions(ctx context.Context, sessionRef string) error {
+	optTarget, err := c.resolveOptionTarget(ctx, sessionRef)
+	if err != nil {
+		return err
+	}
+	sessTarget, err := sessionTarget(sessionRef)
+	if err != nil {
+		return err
+	}
+	args := []string{
+		"set-option", "-t", optTarget, "status", "off", ";",
+		"set-option", "-t", optTarget, "window-size", "latest", ";",
+		"set-window-option", "-qu", "-t", sessTarget, "window-size",
+	}
+	_, stderr, err := c.run(ctx, args...)
+	if err != nil && !isNoServerError(stderr) && !isNotFoundError(stderr) && !isUnsetOptionError(stderr) {
+		return fmt.Errorf("tmux set attach options: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+// RestoreSessionAttachOptions restores previously saved `status` and `window-size` options
+// in a single chained tmux invocation.
+func (c *TmuxClient) RestoreSessionAttachOptions(ctx context.Context, sessionRef, statusVal string, hadLocalStatus bool, wsVal string, hadLocalWS bool) error {
+	optTarget, err := c.resolveOptionTarget(ctx, sessionRef)
+	if err != nil {
+		return err
+	}
+	args := make([]string, 0, 12)
+	if !hadLocalStatus {
+		args = append(args, "set-option", "-qu", "-t", optTarget, "status")
+	} else {
+		args = append(args, "set-option", "-t", optTarget, "status", statusVal)
+	}
+	args = append(args, ";")
+	if !hadLocalWS {
+		args = append(args, "set-option", "-qu", "-t", optTarget, "window-size")
+	} else {
+		args = append(args, "set-option", "-t", optTarget, "window-size", wsVal)
+	}
+	_, stderr, err := c.run(ctx, args...)
+	if err != nil && !isNoServerError(stderr) && !isNotFoundError(stderr) && !isUnsetOptionError(stderr) {
+		return fmt.Errorf("tmux restore attach options: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
 // DetachOtherSessionClients detaches all other tmux clients currently attached to sessionRef
 // while leaving keepTTY (and clients attached to other sessions) untouched.
 func (c *TmuxClient) DetachOtherSessionClients(ctx context.Context, sessionRef, keepTTY string) (int, error) {
@@ -651,17 +777,35 @@ func (c *TmuxClient) DetachOtherSessionClients(ctx context.Context, sessionRef, 
 		}
 		return 0, fmt.Errorf("tmux list-clients: %s: %w", strings.TrimSpace(stderr), err)
 	}
-	detached := 0
+	var toDetach []string
 	for _, tty := range splitNonEmptyLines(out) {
 		tty = strings.TrimSpace(tty)
 		if tty == "" || tty == keepTTY {
 			continue
 		}
-		if _, _, dErr := c.run(ctx, "detach-client", "-t", tty); dErr == nil {
-			detached++
-		}
+		toDetach = append(toDetach, tty)
 	}
-	return detached, nil
+	if len(toDetach) == 0 {
+		return 0, nil
+	}
+	args := make([]string, 0, len(toDetach)*4)
+	for i, tty := range toDetach {
+		if i > 0 {
+			args = append(args, ";")
+		}
+		args = append(args, "detach-client", "-t", tty)
+	}
+	if _, _, dErr := c.run(ctx, args...); dErr != nil {
+		// Fall back to individual detach calls if one client already vanished mid-batch.
+		detached := 0
+		for _, tty := range toDetach {
+			if _, _, err := c.run(ctx, "detach-client", "-t", tty); err == nil {
+				detached++
+			}
+		}
+		return detached, nil
+	}
+	return len(toDetach), nil
 }
 
 // Scroll scrolls an alternate-screen app (vim, less, htop) by sending Up/Down keys,
@@ -719,6 +863,11 @@ func (c *TmuxClient) Scroll(ctx context.Context, sessionRef string, lines int) e
 
 // RenameWindow renames a window in the session by ID or index.
 func (c *TmuxClient) RenameWindow(ctx context.Context, sessionRef, windowID string, index *int, newName string) error {
+	if windowID != "" {
+		if err := c.verifyWindowInSession(ctx, sessionRef, windowID); err != nil {
+			return err
+		}
+	}
 	target, err := windowTarget(sessionRef, windowID, index)
 	if err != nil {
 		return err
@@ -739,8 +888,8 @@ func (c *TmuxClient) CloseActivePane(ctx context.Context, sessionRef, windowID s
 	var target string
 	var err error
 	if windowID != "" {
-		if !validWindowIDRe.MatchString(windowID) {
-			return ErrInvalidName
+		if err := c.verifyWindowInSession(ctx, sessionRef, windowID); err != nil {
+			return err
 		}
 		target = windowID
 	} else {
