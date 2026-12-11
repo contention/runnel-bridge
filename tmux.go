@@ -734,6 +734,28 @@ func (c *TmuxClient) RenameWindow(ctx context.Context, sessionRef, windowID stri
 	return nil
 }
 
+// CloseActivePane closes the active pane in the active window (or in windowID if specified).
+func (c *TmuxClient) CloseActivePane(ctx context.Context, sessionRef, windowID string) error {
+	var target string
+	var err error
+	if windowID != "" {
+		if !validWindowIDRe.MatchString(windowID) {
+			return ErrInvalidName
+		}
+		target = windowID
+	} else {
+		target, err = sessionTarget(sessionRef)
+		if err != nil {
+			return err
+		}
+	}
+	_, stderr, err := c.run(ctx, "kill-pane", "-t", target)
+	if err != nil {
+		return fmt.Errorf("tmux kill-pane: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
 // ReorderWindows rearranges the session's windows into the exact sequence of window IDs
 // specified by orderedIDs while preserving the session's existing sorted window indices
 // and without changing the currently active window.

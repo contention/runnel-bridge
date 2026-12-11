@@ -587,6 +587,13 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		a.triggerRefresh()
 		return nil
 
+	case "close_pane":
+		if err := a.server.tmux.CloseActivePane(a.ctx, a.sessionID, ctrl.ID); err != nil {
+			return err
+		}
+		a.triggerRefresh()
+		return nil
+
 	case "rename_session":
 		if err := a.server.tmux.RenameSession(a.ctx, a.sessionID, ctrl.Name); err != nil {
 			return err

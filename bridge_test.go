@@ -491,6 +491,18 @@ func TestWindowPanesZoomAndReorder(t *testing.T) {
 	if reordered[0].Name != "third" || !reordered[1].Zoomed || reordered[1].Panes != 2 {
 		t.Fatalf("unexpected reordered windows metadata: %+v", reordered)
 	}
+
+	// Close the active pane in the 2-pane window and verify pane count returns to 1.
+	sendJSON(t, ctx, conn, map[string]any{
+		"type": "close_pane",
+		"id":   reordered[1].ID,
+	})
+	afterClosePane := waitWindows(t, windowsCh, func(w []Window) bool {
+		return len(w) == 3 && w[1].ID == reordered[1].ID && w[1].Panes == 1 && !w[1].Zoomed
+	})
+	if afterClosePane[1].Panes != 1 || afterClosePane[1].Zoomed {
+		t.Fatalf("expected 1 unzoomed pane after close_pane, got %+v", afterClosePane[1])
+	}
 }
 
 func doJSON(t *testing.T, method, url, token string, body any, wantStatus int, out any) {
