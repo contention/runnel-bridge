@@ -1,0 +1,29 @@
+# systemd user unit for Runnel Bridge
+#
+# Quick setup (recommended):
+#   runnel-bridge init
+#   runnel-bridge service install
+#
+# Manual setup:
+#   mkdir -p ~/.config/systemd/user
+#   cp runnel-bridge.service ~/.config/systemd/user/runnel-bridge.service
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now runnel-bridge.service
+#
+# Keep running after SSH logout / across reboots:
+#   sudo loginctl enable-linger "$USER"
+
+[Unit]
+Description=Runnel Bridge companion server for Runnel iOS
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/runnel-bridge --addr :7681 --token-file %h/.config/runnel-bridge/token
+Restart=on-failure
+RestartSec=3
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+
+[Install]
+WantedBy=default.target

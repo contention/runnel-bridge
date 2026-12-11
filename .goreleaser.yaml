@@ -1,0 +1,99 @@
+version: 2
+
+project_name: runnel-bridge
+
+before:
+  hooks:
+    - go mod tidy
+    - go test ./...
+
+builds:
+  - id: runnel-bridge
+    main: .
+    binary: runnel-bridge
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - darwin
+      - linux
+    goarch:
+      - amd64
+      - arm64
+    ldflags:
+      - -s -w
+      - -X main.buildVersion={{.Version}}
+      - -X main.buildCommit={{.ShortCommit}}
+      - -X main.buildDate={{.Date}}
+
+archives:
+  - id: default
+    formats: [tar.gz]
+    name_template: >-
+      {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
+    files:
+      - README.md
+      - packaging/systemd/runnel-bridge.service
+      - packaging/launchd/com.contention.runnel-bridge.plist
+
+checksum:
+  name_template: "checksums.txt"
+
+nfpms:
+  - id: runnel-bridge-linux
+    package_name: runnel-bridge
+    vendor: contention
+    homepage: https://github.com/contention/runnel-bridge
+    maintainer: contention
+    description: Companion HTTP/WebSocket bridge for Runnel iOS
+    formats:
+      - deb
+      - rpm
+    bindir: /usr/bin
+    recommends:
+      - tmux
+      - git
+    contents:
+      - src: packaging/systemd/runnel-bridge.service
+        dst: /usr/lib/systemd/user/runnel-bridge.service
+
+brews:
+  - name: runnel-bridge
+    repository:
+      owner: contention
+      name: homebrew-tap
+      token: "{{ .Env.HOMEBREW_TAP_GITHUB_TOKEN }}"
+    commit_author:
+      name: github-actions[bot]
+      email: 41898282+github-actions[bot]@users.noreply.github.com
+    directory: Formula
+    homepage: https://github.com/contention/runnel-bridge
+    description: Lightweight Go companion bridge for Runnel iOS (macOS & Linux)
+    dependencies:
+      - name: tmux
+    install: |
+      bin.install "runnel-bridge"
+    service: |
+      run [opt_bin/"runnel-bridge", "--addr", ":7681"]
+      keep_alive true
+      environment_variables PATH: "#{HOMEBREW_PREFIX}/bin:/usr/local/bin:/usr/bin:/bin"
+      log_path var/"log/runnel-bridge.log"
+      error_log_path var/"log/runnel-bridge.log"
+    caveats: |
+      Initialize your persistent token and view the pairing QR code:
+        runnel-bridge init
+
+      Then start the background service:
+        brew services start runnel-bridge
+
+      View the pairing QR code and token anytime with:
+        runnel-bridge pair
+    test: |
+      assert_match "runnel-bridge", shell_output("#{bin}/runnel-bridge version")
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"

@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"runtime"
+	"strings"
+	"syscall"
+	"time"
+)
+
+var (
+	buildVersion = "dev"
+	buildCommit  = "none"
+	buildDate    = "unknown"
+)
+
+func main() {
+	if len(os.Args) > 1 && !strings.HasPrefix(os.Args[1], "-") {
+		switch os.Args[1] {
+		case "init":
+			os.Exit(runInitCommand(os.Args[2:]))
+		case "pair":
+			os.Exit(runPairCommand(os.Args[2:]))
+		case "service":
+			os.Exit(runServiceCommand(os.Args[2:]))
+		case "version":
+			fmt.Printf("runnel-bridge %s (%s, %s/%s, built %s)\n", buildVersion, buildCommit, runtime.GOOS, runtime.GOARCH, buildDate)
+			return
+		case "serve":
+			runServer(os.Args[2:])
+			return
+		case "help":
+			printRootUsage()
+			return
+		}
+	}
+
+	runServer(os.Args[1:])
+}
+
+func printRootUsage() {
+	fmt.Println("runnel-bridge — companion bridge for Runnel iOS")
+	fmt.Println()
+	fmt.Println("Usage:")
+	fmt.Println("  runnel-bridge [flags]                   Start Runnel Bridge")
+	fmt.Println("  runnel-bridge init [flags]              Generate/save token and display pairing QR code")
+	fmt.Println("  runnel-bridge pair [flags]              Show saved pairing URI and QR code")
+	fmt.Println("  runnel-bridge service <action> [flags]  Manage background service (install|uninstall|start|stop|status)")
+	fmt.Println("  runnel-bridge version                   Print version information")
+}
+
+func runServer(args []string) {
+	fs := flag.NewFlagSet("runnel-bridge", flag.ExitOnError)
+	fs.Usage = func() {
+		printRootUsage()
+		fmt.Println()
+		fmt.Println("Server flags:")
+		fs.PrintDefaults()
+	}
+
+	defaultAddr := envOrDefault("BRIDGE_ADDR", ":7681")
+	defaultToken := os.Getenv("BRIDGE_TOKEN")
+	defaultSocket := os.Getenv("TMUX_SOCKET")
+	defaultFSRoots := os.Getenv("BRIDGE_FS_ROOTS")
+
+	addr := fs.String("addr", defaultAddr, "HTTP listen address (e.g. :7681 or 127.0.0.1:7681)")
+	token := fs.String("token", "", "Bearer auth token (deprecated: prefer BRIDGE_TOKEN or --token-file)")
+	tokenFile := fs.String("token-file", "", "Path to a file containing the bearer auth token")
+	socket := fs.String("socket", defaultSocket, "Optional tmux socket name (-L)")
+	tlsCert := fs.String("tls-cert", "", "Path to TLS certificate file (enables HTTPS/WSS when paired with --tls-key)")
+	tlsKey := fs.String("tls-key", "", "Path to TLS private key file")
+	fsRoots := fs.String("fs-root", defaultFSRoots, "Optional comma-separated root directories allowed for /fs and /git endpoints")
+	readOnly := fs.Bool("read-only", false, "Disable file writes and mutating git/tailscale endpoints")
+	allowQueryToken := fs.Bool("allow-query-token", false, "Allow legacy ?token= query parameter authentication")
+	_ = fs.Parse(args)
+
+	if (*tlsCert == "") != (*tlsKey == "") {
+		slog.Error("both --tls-cert and --tls-key must be provided together")
+		os.Exit(1)
+	}
+
+	authToken := strings.TrimSpace(defaultToken)
+	if *tokenFile != "" {
+		raw, err := os.ReadFile(*tokenFile)
+		if err != nil {
+			slog.Error("failed to read --token-file", "path", *tokenFile, "err", err)
+			os.Exit(1)
+		}
+		authToken = strings.TrimSpace(string(raw))
+	}
+	if *token != "" {
+		slog.Warn("--token CLI flag exposes the secret in process listings; prefer BRIDGE_TOKEN or --token-file")
+		authToken = strings.TrimSpace(*token)
+	}
+	if authToken == "" {
+		if saved, path, err := readPersistedToken(); err == nil && saved != "" {
+			authToken = saved
+			slog.Info("loaded persisted bridge token", "path", path)
+		}
+	}
+	if authToken == "" {
+		generated, err := generateToken()
+		if err != nil {
+			slog.Error("failed to generate auth token", "err", err)
+			os.Exit(1)
+		}
+		authToken = generated
+		slog.Info("No BRIDGE_TOKEN or saved token found; generated ephemeral token (run `runnel-bridge init` to persist)", "token", authToken)
+	} else if len(authToken) < 24 {
+		slog.Warn("BRIDGE_TOKEN is shorter than 24 characters; consider using a stronger secret")
+	}
+
+	useTLS := *tlsCert != "" && *tlsKey != ""
+	if !useTLS && !isLoopbackAddr(*addr) {
+		slog.Warn("listening on non-loopback address without TLS; ensure traffic is protected by Tailscale or a trusted VPN", "addr", *addr)
+	}
+
+	var allowedRoots []string
+	for _, r := range strings.Split(*fsRoots, ",") {
+		if trimmed := strings.TrimSpace(r); trimmed != "" {
+			allowedRoots = append(allowedRoots, trimmed)
+		}
+	}
+
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
+
+	tmux := NewTmuxClient(*socket)
+	if ok, ver, _ := tmux.CheckAvailable(rootCtx); ok {
+		slog.Info("detected tmux", "version", ver)
+	} else {
+		slog.Warn("tmux binary not found in PATH; install tmux before creating sessions")
+	}
+
+	srv := NewServer(tmux, authToken, ServerConfig{
+		FSRoots:         allowedRoots,
+		ReadOnly:        *readOnly,
+		AllowQueryToken: *allowQueryToken,
+		ListenPort:      parseListenPort(*addr),
+	})
+
+	httpServer := &http.Server{
+		Addr:              *addr,
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+		BaseContext: func(net.Listener) context.Context {
+			return rootCtx
+		},
+	}
+
+	go func() {
+		slog.Info("runnel-bridge listening", "version", buildVersion, "addr", *addr, "tls", useTLS, "read_only", *readOnly)
+		var err error
+		if useTLS {
+			err = httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
+		} else {
+			err = httpServer.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			slog.Error("server error", "err", err)
+			os.Exit(1)
+		}
+	}()
+
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
+	<-stop
+
+	slog.Info("shutting down runnel-bridge...")
+	// Cancel rootCtx first so active hijacked WebSockets unwind, kill child PTYs,
+	// and restore tmux session status options before process exit.
+	rootCancel()
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = httpServer.Shutdown(shutdownCtx)
+	srv.WaitActiveConnections(shutdownCtx)
+}
+
+func envOrDefault(key, fallback string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func isLoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}

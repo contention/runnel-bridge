@@ -1,0 +1,348 @@
+package main
+
+import (
+	"context"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sync"
+	"time"
+)
+
+type ServerConfig struct {
+	FSRoots         []string
+	ReadOnly        bool
+	AllowQueryToken bool
+	ListenPort      int
+	Tailscale       *TailscaleClient
+}
+
+type HealthResponse struct {
+	Status        string `json:"status"`
+	Version       string `json:"version,omitempty"`
+	OS            string `json:"os"`
+	Arch          string `json:"arch"`
+	TmuxAvailable bool   `json:"tmux_available"`
+	TmuxVersion   string `json:"tmux_version,omitempty"`
+}
+
+type savedStatusState struct {
+	mu        sync.Mutex
+	count     int
+	hadLocal  bool
+	prevValue string
+}
+
+type Server struct {
+	tmux      *TmuxClient
+	tailscale *TailscaleClient
+	token     string
+	cfg       ServerConfig
+
+	allowedRoots []string
+
+	statusMu    sync.Mutex
+	statusSaves map[string]*savedStatusState
+
+	activeWS sync.WaitGroup
+
+	rootsCacheMu     sync.Mutex
+	cachedQuickRoots []DirEntry
+	rootsCachedAt    time.Time
+
+	tmuxCheckMu      sync.Mutex
+	cachedTmuxOK     bool
+	cachedTmuxVer    string
+	tmuxCheckedAt    time.Time
+}
+
+func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
+	var cfg ServerConfig
+	if len(cfgs) > 0 {
+		cfg = cfgs[0]
+	}
+
+	home, _ := os.UserHomeDir()
+	var resolvedRoots []string
+	for _, raw := range cfg.FSRoots {
+		clean := resolvePath(raw, home)
+		if eval, err := filepath.EvalSymlinks(clean); err == nil {
+			clean = eval
+		}
+		resolvedRoots = append(resolvedRoots, clean)
+	}
+
+	tsClient := cfg.Tailscale
+	if tsClient == nil {
+		tsClient = NewTailscaleClient(cfg.ListenPort)
+	}
+
+	return &Server{
+		tmux:         tmux,
+		tailscale:    tsClient,
+		token:        token,
+		cfg:          cfg,
+		allowedRoots: resolvedRoots,
+		statusSaves:  make(map[string]*savedStatusState),
+	}
+}
+
+func (s *Server) WaitActiveConnections(ctx context.Context) {
+	done := make(chan struct{})
+	go func() {
+		s.activeWS.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+}
+
+func (s *Server) getOrCreateStatusState(sessionID string) *savedStatusState {
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	st, ok := s.statusSaves[sessionID]
+	if !ok {
+		st = &savedStatusState{}
+		s.statusSaves[sessionID] = st
+	}
+	return st
+}
+
+// acquireHiddenStatus hides the tmux status bar for sessionID on the first attached
+// client, serializing tmux calls per-session rather than holding the global map lock.
+func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
+	st := s.getOrCreateStatusState(sessionID)
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	if st.count > 0 {
+		st.count++
+		return
+	}
+	prevVal, hadLocal, _ := s.tmux.SessionStatusOption(ctx, sessionID)
+	st.hadLocal = hadLocal
+	st.prevValue = prevVal
+	st.count = 1
+	_ = s.tmux.SetSessionStatus(ctx, sessionID, "off", false)
+}
+
+func (s *Server) releaseHiddenStatus(sessionID string) {
+	s.statusMu.Lock()
+	st, ok := s.statusSaves[sessionID]
+	s.statusMu.Unlock()
+	if !ok {
+		return
+	}
+
+	st.mu.Lock()
+	if st.count <= 0 {
+		st.mu.Unlock()
+		return
+	}
+	st.count--
+	if st.count > 0 {
+		st.mu.Unlock()
+		return
+	}
+	savedVal := st.prevValue
+	savedHadLocal := st.hadLocal
+	st.mu.Unlock()
+
+	restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.tmux.SetSessionStatus(restoreCtx, sessionID, savedVal, !savedHadLocal)
+
+	// Clean up idle entry if no new client acquired it in the meantime.
+	s.statusMu.Lock()
+	if cur, exists := s.statusSaves[sessionID]; exists && cur == st {
+		if st.mu.TryLock() {
+			if st.count == 0 {
+				delete(s.statusSaves, sessionID)
+			}
+			st.mu.Unlock()
+		}
+	}
+	s.statusMu.Unlock()
+}
+
+func (s *Server) requireWritable(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.ReadOnly {
+			writeJSONError(w, http.StatusForbidden, "bridge is running in read-only mode")
+			return
+		}
+		next(w, r)
+	}
+}
+
+func (s *Server) Handler() http.Handler {
+	mux := http.NewServeMux()
+
+	// Unauthenticated health probe for quick reachability and tmux availability checks.
+	mux.HandleFunc("GET /health", s.handleHealth)
+
+	authed := http.NewServeMux()
+	authed.HandleFunc("GET /sessions", s.handleListSessions)
+	authed.HandleFunc("POST /sessions", s.handleCreateSession)
+	authed.HandleFunc("PATCH /sessions/{name}", s.handleUpdateSession)
+	authed.HandleFunc("DELETE /sessions/{name}", s.handleDeleteSession)
+	authed.HandleFunc("GET /sessions/{name}/windows", s.handleListWindows)
+	authed.HandleFunc("GET /sessions/{name}/cwd", s.handleSessionCWD)
+	authed.HandleFunc("GET /sessions/{name}/attach", s.handleAttach)
+	authed.HandleFunc("GET /fs/dirs", s.handleListDirs)
+	authed.HandleFunc("GET /fs/list", s.handleListFiles)
+	authed.HandleFunc("GET /fs/file", s.handleReadFile)
+	authed.HandleFunc("PUT /fs/file", s.requireWritable(s.handleWriteFile))
+	authed.HandleFunc("GET /git/status", s.handleGitStatus)
+	authed.HandleFunc("GET /git/diff", s.handleGitDiff)
+	authed.HandleFunc("POST /git/stage", s.requireWritable(s.handleGitStage))
+	authed.HandleFunc("POST /git/unstage", s.requireWritable(s.handleGitUnstage))
+	authed.HandleFunc("POST /git/discard", s.requireWritable(s.handleGitDiscard))
+	authed.HandleFunc("POST /git/commit", s.requireWritable(s.handleGitCommit))
+	authed.HandleFunc("POST /git/push", s.requireWritable(s.handleGitPush))
+	authed.HandleFunc("POST /git/pull", s.requireWritable(s.handleGitPull))
+	authed.HandleFunc("GET /git/branches", s.handleGitBranches)
+	authed.HandleFunc("POST /git/checkout", s.requireWritable(s.handleGitCheckout))
+	authed.HandleFunc("GET /tailscale/status", s.handleTailscaleStatus)
+	authed.HandleFunc("POST /tailscale/serve/start", s.requireWritable(s.handleTailscaleServeStart))
+	authed.HandleFunc("POST /tailscale/serve/stop", s.requireWritable(s.handleTailscaleServeStop))
+
+	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, authed))
+	return mux
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	tmuxOK, tmuxVer := s.checkTmuxCached(r.Context())
+	writeJSON(w, http.StatusOK, HealthResponse{
+		Status:        "ok",
+		Version:       buildVersion,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		TmuxAvailable: tmuxOK,
+		TmuxVersion:   tmuxVer,
+	})
+}
+
+func (s *Server) checkTmuxCached(ctx context.Context) (bool, string) {
+	s.tmuxCheckMu.Lock()
+	if s.cachedTmuxOK && time.Since(s.tmuxCheckedAt) < 10*time.Second {
+		ok, ver := s.cachedTmuxOK, s.cachedTmuxVer
+		s.tmuxCheckMu.Unlock()
+		return ok, ver
+	}
+	s.tmuxCheckMu.Unlock()
+
+	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ok, ver, _ := s.tmux.CheckAvailable(checkCtx)
+
+	s.tmuxCheckMu.Lock()
+	s.cachedTmuxOK = ok
+	s.cachedTmuxVer = ver
+	s.tmuxCheckedAt = time.Now()
+	s.tmuxCheckMu.Unlock()
+	return ok, ver
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	sessions, err := s.tmux.ListSessions(r.Context())
+	if err != nil {
+		writeTmuxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
+}
+
+type createSessionRequest struct {
+	Name string `json:"name"`
+	Dir  string `json:"dir,omitempty"`
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[createSessionRequest](w, r, 4096, true)
+	if !ok {
+		return
+	}
+
+	session, err := s.tmux.NewSession(r.Context(), req.Name, req.Dir)
+	if err != nil {
+		writeTmuxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, session)
+}
+
+type updateSessionRequest struct {
+	Name *string `json:"name,omitempty"`
+	Dir  *string `json:"dir,omitempty"`
+}
+
+func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
+	currentName := r.PathValue("name")
+	req, ok := decodeJSONBody[updateSessionRequest](w, r, 4096, false)
+	if !ok {
+		return
+	}
+
+	if req.Name != nil && *req.Name != currentName {
+		if err := s.tmux.RenameSession(r.Context(), currentName, *req.Name); err != nil {
+			writeTmuxError(w, err)
+			return
+		}
+		currentName = *req.Name
+	}
+
+	if req.Dir != nil {
+		if err := s.tmux.SetSessionDir(r.Context(), currentName, *req.Dir); err != nil {
+			writeTmuxError(w, err)
+			return
+		}
+	}
+
+	sessions, err := s.tmux.ListSessions(r.Context())
+	if err == nil {
+		for _, sess := range sessions {
+			if sess.Name == currentName {
+				writeJSON(w, http.StatusOK, sess)
+				return
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, Session{Name: currentName})
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.tmux.KillSession(r.Context(), name); err != nil {
+		writeTmuxError(w, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleSessionCWD(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if dir, err := s.tmux.SessionDir(r.Context(), name); err == nil && dir != "" {
+		writeJSON(w, http.StatusOK, map[string]string{"dir": dir})
+		return
+	}
+	dir, err := s.tmux.ActivePaneDir(r.Context(), name)
+	if err != nil {
+		writeTmuxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"dir": dir})
+}
+
+func (s *Server) handleListWindows(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	windows, err := s.tmux.ListWindows(r.Context(), name)
+	if err != nil {
+		writeTmuxError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"windows": windows})
+}
