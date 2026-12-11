@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +68,8 @@ type Window struct {
 	Index  int    `json:"index"`
 	Name   string `json:"name"`
 	Active bool   `json:"active"`
+	Panes  int    `json:"panes"`
+	Zoomed bool   `json:"zoomed"`
 }
 
 // SessionSnapshot captures session metadata and windows from a single tmux invocation.
@@ -392,7 +395,7 @@ func (c *TmuxClient) GetSessionSnapshot(ctx context.Context, sessionRef string) 
 	if err != nil {
 		return SessionSnapshot{}, err
 	}
-	const format = "#{session_name}\t#{@default_dir}\t#{window_id}\t#{window_index}\t#{window_active}\t#{window_name}"
+	const format = "#{session_name}\t#{@default_dir}\t#{window_id}\t#{window_index}\t#{window_active}\t#{window_panes}\t#{window_zoomed_flag}\t#{window_name}"
 	out, stderr, err := c.run(ctx, "list-windows", "-t", target, "-F", format)
 	if err != nil {
 		if isNoServerError(stderr) || isNotFoundError(stderr) {
@@ -405,8 +408,8 @@ func (c *TmuxClient) GetSessionSnapshot(ctx context.Context, sessionRef string) 
 		Windows: make([]Window, 0),
 	}
 	for _, line := range splitNonEmptyLines(out) {
-		parts := strings.SplitN(line, "\t", 6)
-		if len(parts) != 6 {
+		parts := strings.SplitN(line, "\t", 8)
+		if len(parts) != 8 {
 			continue
 		}
 		if snap.Name == "" {
@@ -414,11 +417,17 @@ func (c *TmuxClient) GetSessionSnapshot(ctx context.Context, sessionRef string) 
 			snap.Dir = parts[1]
 		}
 		idx, _ := strconv.Atoi(parts[3])
+		panes, _ := strconv.Atoi(parts[5])
+		if panes < 1 {
+			panes = 1
+		}
 		snap.Windows = append(snap.Windows, Window{
 			ID:     parts[2],
 			Index:  idx,
 			Active: parts[4] == "1",
-			Name:   parts[5],
+			Panes:  panes,
+			Zoomed: parts[6] == "1",
+			Name:   parts[7],
 		})
 	}
 	return snap, nil
@@ -721,6 +730,64 @@ func (c *TmuxClient) RenameWindow(ctx context.Context, sessionRef, windowID stri
 	_, stderr, err := c.run(ctx, "rename-window", "-t", target, "--", newName)
 	if err != nil {
 		return fmt.Errorf("tmux rename-window: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+// ReorderWindows rearranges the session's windows into the exact sequence of window IDs
+// specified by orderedIDs while preserving the session's existing sorted window indices
+// and without changing the currently active window.
+func (c *TmuxClient) ReorderWindows(ctx context.Context, sessionRef string, orderedIDs []string) error {
+	if len(orderedIDs) < 2 {
+		return nil
+	}
+	seen := make(map[string]bool, len(orderedIDs))
+	for _, id := range orderedIDs {
+		if !validWindowIDRe.MatchString(id) || seen[id] {
+			return ErrInvalidName
+		}
+		seen[id] = true
+	}
+
+	current, err := c.ListWindows(ctx, sessionRef)
+	if err != nil {
+		return err
+	}
+	if len(current) != len(orderedIDs) {
+		return errors.New("window list changed; try reordering again")
+	}
+
+	targetIndices := make([]int, len(current))
+	indexByID := make(map[string]int, len(current))
+	idByIndex := make(map[int]string, len(current))
+	for i, w := range current {
+		if !seen[w.ID] {
+			return errors.New("window list changed; try reordering again")
+		}
+		targetIndices[i] = w.Index
+		indexByID[w.ID] = w.Index
+		idByIndex[w.Index] = w.ID
+	}
+	sort.Ints(targetIndices)
+
+	for pos, desiredID := range orderedIDs {
+		targetIdx := targetIndices[pos]
+		currentIdx := indexByID[desiredID]
+		if currentIdx == targetIdx {
+			continue
+		}
+		occupantID := idByIndex[targetIdx]
+		if occupantID == "" {
+			return errors.New("unexpected missing target window index")
+		}
+		_, stderr, err := c.run(ctx, "swap-window", "-d", "-s", desiredID, "-t", occupantID)
+		if err != nil {
+			return fmt.Errorf("tmux swap-window: %s: %w", strings.TrimSpace(stderr), err)
+		}
+		indexByID[desiredID] = targetIdx
+		indexByID[occupantID] = currentIdx
+		idByIndex[targetIdx] = desiredID
+		idByIndex[currentIdx] = occupantID
 	}
 	return nil
 }
