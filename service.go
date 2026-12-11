@@ -131,15 +131,27 @@ func parseListenPort(addr string) int {
 	return p
 }
 
+func shortMagicDNSName(dnsName string) string {
+	trimmed := strings.TrimSuffix(strings.TrimSpace(dnsName), ".")
+	if trimmed == "" {
+		return ""
+	}
+	if idx := strings.IndexByte(trimmed, '.'); idx > 0 {
+		return trimmed[:idx]
+	}
+	return trimmed
+}
+
 func detectPairingHost(ctx context.Context, addr string) string {
 	port := parseListenPort(addr)
 
-	// 1. Prefer Tailscale MagicDNS name or Tailscale IPv4 if Tailscale is running.
+	// 1. Prefer Tailscale MagicDNS short machine name (e.g. macmini:7681),
+	//    falling back to Tailscale IPv4 if DNSName is unavailable.
 	ts := NewTailscaleClient()
 	status := ts.Status(ctx)
 	if status.Running {
-		if status.DNSName != "" {
-			return fmt.Sprintf("%s:%d", status.DNSName, port)
+		if short := shortMagicDNSName(status.DNSName); short != "" {
+			return fmt.Sprintf("%s:%d", short, port)
 		}
 		for _, ip := range status.TailscaleIPs {
 			if parsed := net.ParseIP(ip); parsed != nil && parsed.To4() != nil {

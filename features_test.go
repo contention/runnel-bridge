@@ -297,9 +297,15 @@ LISTEN 0 128 [::]:8080 [::]:* users:(("caddy",pid=42,fd=7))`
 }
 
 func TestUnitQRCodeAndServiceTemplates(t *testing.T) {
-	uri := buildPairingURI("my-server.tailnet.ts.net:7681", "0123456789abcdef0123456789abcdef0123456789abcdef")
+	uri := buildPairingURI("macmini:7681", "0123456789abcdef0123456789abcdef0123456789abcdef")
 	if !strings.HasPrefix(uri, "runnel://pair?") {
 		t.Fatalf("unexpected pairing URI: %s", uri)
+	}
+	if got := shortMagicDNSName("macmini.rhinoceros-major.ts.net."); got != "macmini" {
+		t.Fatalf("expected shortMagicDNSName to return 'macmini', got %q", got)
+	}
+	if got := shortMagicDNSName("devbox"); got != "devbox" {
+		t.Fatalf("expected shortMagicDNSName('devbox') == 'devbox', got %q", got)
 	}
 
 	qr, err := EncodeQR([]byte(uri))
