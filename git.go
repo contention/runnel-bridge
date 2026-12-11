@@ -21,6 +21,8 @@ var (
 	ErrNotGitRepo     = errors.New("not a git repository")
 	validCommitRef    = regexp.MustCompile(`^[0-9a-fA-F]{4,40}$`)
 	validBranchNameRe = regexp.MustCompile(`^[a-zA-Z0-9._/@-]{1,128}$`)
+	gitRemoteURLRe    = regexp.MustCompile(`https?://[^\s<>"]+`)
+	gitPushRefRe      = regexp.MustCompile(`(?m)^\s*(?:\*\s+\[new branch\]|[0-9a-fA-F]+\.\.\.?[0-9a-fA-F]+)\s+\S+\s+->\s+(\S+)`)
 )
 
 const (
@@ -61,9 +63,12 @@ type GitDiffResponse struct {
 }
 
 type GitBranch struct {
-	Name     string `json:"name"`
-	Current  bool   `json:"current"`
-	Upstream string `json:"upstream,omitempty"`
+	Name              string `json:"name"`
+	Current           bool   `json:"current"`
+	Upstream          string `json:"upstream,omitempty"`
+	LastCommitTime    string `json:"last_commit_time,omitempty"`
+	LastCommitSubject string `json:"last_commit_subject,omitempty"`
+	Merged            bool   `json:"merged,omitempty"`
 }
 
 type GitBranchesResponse struct {
@@ -72,7 +77,9 @@ type GitBranchesResponse struct {
 }
 
 type GitActionResponse struct {
-	Output string `json:"output"`
+	Output  string `json:"output"`
+	Summary string `json:"summary,omitempty"`
+	URL     string `json:"url,omitempty"`
 }
 
 func runGitWithTimeout(ctx context.Context, timeout time.Duration, dir string, args ...string) (string, string, error) {
@@ -153,7 +160,7 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	}()
 	go func() {
 		defer wg.Done()
-		logOut, _, logErr = runGit(r.Context(), root, "log", "-n", "10", "--format=%h%x09%s%x09%cr%x09%an")
+		logOut, _, logErr = runGit(r.Context(), root, "log", "-n", "20", "--format=%h%x09%s%x09%cr%x09%an")
 	}()
 	wg.Wait()
 
@@ -543,7 +550,13 @@ func (s *Server) handleGitPush(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, gitErrMsg(stderr, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, GitActionResponse{Output: strings.TrimSpace(out + "\n" + stderr)})
+	raw := strings.TrimSpace(out + "\n" + stderr)
+	summary, remoteURL := summarizeGitSyncOutput(true, raw)
+	writeJSON(w, http.StatusOK, GitActionResponse{
+		Output:  raw,
+		Summary: summary,
+		URL:     remoteURL,
+	})
 }
 
 func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
@@ -562,7 +575,62 @@ func (s *Server) handleGitPull(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, gitErrMsg(stderr, err))
 		return
 	}
-	writeJSON(w, http.StatusOK, GitActionResponse{Output: strings.TrimSpace(out + "\n" + stderr)})
+	raw := strings.TrimSpace(out + "\n" + stderr)
+	summary, remoteURL := summarizeGitSyncOutput(false, raw)
+	writeJSON(w, http.StatusOK, GitActionResponse{
+		Output:  raw,
+		Summary: summary,
+		URL:     remoteURL,
+	})
+}
+
+func summarizeGitSyncOutput(isPush bool, raw string) (summary string, remoteURL string) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		if isPush {
+			return "Pushed successfully", ""
+		}
+		return "Already up to date", ""
+	}
+
+	// Extract PR/remote link if present on remote: lines.
+	for _, line := range strings.Split(trimmed, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "remote:") {
+			if match := gitRemoteURLRe.FindString(line); match != "" {
+				remoteURL = strings.TrimRight(match, ".,;)")
+				break
+			}
+		}
+	}
+
+	lower := strings.ToLower(trimmed)
+	if isPush {
+		if strings.Contains(lower, "everything up-to-date") {
+			return "Everything up to date", remoteURL
+		}
+		if matches := gitPushRefRe.FindStringSubmatch(trimmed); len(matches) == 2 {
+			targetBranch := matches[1]
+			if strings.Contains(trimmed, "[new branch]") {
+				return "Published branch " + targetBranch, remoteURL
+			}
+			return "Pushed to " + targetBranch, remoteURL
+		}
+		if strings.Contains(trimmed, "[new branch]") {
+			return "Published new branch", remoteURL
+		}
+		return "Pushed successfully", remoteURL
+	}
+
+	if strings.Contains(lower, "already up to date") || strings.Contains(lower, "already up-to-date") {
+		return "Already up to date", remoteURL
+	}
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		if strings.Contains(l, "file changed") || strings.Contains(l, "files changed") {
+			return "Pulled · " + l, remoteURL
+		}
+	}
+	return "Pulled latest changes", remoteURL
 }
 
 func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
@@ -572,33 +640,82 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	out, stderr, err := runGit(r.Context(), root, "branch", "--format=%(HEAD)%09%(refname:short)%09%(upstream:short)")
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, gitErrMsg(stderr, err))
+	var (
+		branchOut, branchStderr string
+		branchErr               error
+		mergedOut               string
+		mergedErr               error
+		wg                      sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		branchOut, branchStderr, branchErr = runGit(
+			r.Context(),
+			root,
+			"branch",
+			"--sort=-committerdate",
+			"--format=%(HEAD)%09%(refname:short)%09%(upstream:short)%09%(committerdate:relative)%09%(contents:subject)",
+		)
+	}()
+	go func() {
+		defer wg.Done()
+		mergedOut, _, mergedErr = runGit(r.Context(), root, "branch", "--merged", "HEAD", "--format=%(refname:short)")
+	}()
+	wg.Wait()
+
+	if branchErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, gitErrMsg(branchStderr, branchErr))
 		return
 	}
 
+	mergedSet := make(map[string]bool)
+	if mergedErr == nil {
+		for _, line := range splitNonEmptyLines(mergedOut) {
+			mergedSet[strings.TrimSpace(line)] = true
+		}
+	}
+
 	branches := make([]GitBranch, 0)
+	var currentBranch *GitBranch
 	current := ""
-	for _, line := range splitNonEmptyLines(out) {
-		parts := strings.SplitN(line, "\t", 3)
+	for _, line := range splitNonEmptyLines(branchOut) {
+		parts := strings.SplitN(line, "\t", 5)
 		if len(parts) < 2 {
 			continue
 		}
 		isCurrent := parts[0] == "*"
 		name := parts[1]
 		upstream := ""
-		if len(parts) == 3 {
+		if len(parts) >= 3 {
 			upstream = parts[2]
+		}
+		lastCommitTime := ""
+		if len(parts) >= 4 {
+			lastCommitTime = parts[3]
+		}
+		lastCommitSubject := ""
+		if len(parts) >= 5 {
+			lastCommitSubject = parts[4]
+		}
+		entry := GitBranch{
+			Name:              name,
+			Current:           isCurrent,
+			Upstream:          upstream,
+			LastCommitTime:    lastCommitTime,
+			LastCommitSubject: lastCommitSubject,
+			Merged:            !isCurrent && mergedSet[name],
 		}
 		if isCurrent {
 			current = name
+			c := entry
+			currentBranch = &c
+		} else {
+			branches = append(branches, entry)
 		}
-		branches = append(branches, GitBranch{
-			Name:     name,
-			Current:  isCurrent,
-			Upstream: upstream,
-		})
+	}
+	if currentBranch != nil {
+		branches = append([]GitBranch{*currentBranch}, branches...)
 	}
 
 	writeJSON(w, http.StatusOK, GitBranchesResponse{
@@ -658,6 +775,55 @@ func (s *Server) handleGitCheckout(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, GitActionResponse{Output: strings.TrimSpace(out + "\n" + stderr)})
+}
+
+type gitDeleteBranchRequest struct {
+	Path   string `json:"path"`
+	Branch string `json:"branch"`
+	Force  bool   `json:"force,omitempty"`
+}
+
+func (s *Server) handleGitDeleteBranch(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[gitDeleteBranchRequest](w, r, 16*1024, false)
+	if !ok {
+		return
+	}
+	branch := strings.TrimSpace(req.Branch)
+	if !isValidBranchName(branch) {
+		writeJSONError(w, http.StatusBadRequest, "invalid branch name")
+		return
+	}
+	root, err := s.resolveGitRoot(r.Context(), req.Path)
+	if err != nil {
+		writeGitLookupError(w, err)
+		return
+	}
+
+	if curOut, _, curErr := runGit(r.Context(), root, "rev-parse", "--abbrev-ref", "HEAD"); curErr == nil {
+		if strings.TrimSpace(curOut) == branch {
+			writeJSONError(w, http.StatusBadRequest, "cannot delete the currently checked-out branch")
+			return
+		}
+	}
+
+	flag := "-d"
+	if req.Force {
+		flag = "-D"
+	}
+	out, stderr, err := runGit(r.Context(), root, "branch", flag, "--", branch)
+	if err != nil {
+		lowerErr := strings.ToLower(stderr)
+		if !req.Force && strings.Contains(lowerErr, "not fully merged") {
+			writeJSONError(w, http.StatusConflict, fmt.Sprintf("Branch %q has unmerged commits. Force delete to remove it anyway.", branch))
+			return
+		}
+		writeJSONError(w, http.StatusBadRequest, gitErrMsg(stderr, err))
+		return
+	}
+	writeJSON(w, http.StatusOK, GitActionResponse{
+		Output:  strings.TrimSpace(out + "\n" + stderr),
+		Summary: fmt.Sprintf("Deleted branch %s", branch),
+	})
 }
 
 // safeRepoFile validates that rel is a relative path strictly inside root,

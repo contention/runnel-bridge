@@ -332,3 +332,162 @@ func TestUnitValidationHelpers(t *testing.T) {
 		t.Fatalf("expected cross-host origin to be rejected")
 	}
 }
+
+func TestUnitGitBranchesMetadataAndDelete(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	repo := t.TempDir()
+	mustGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	mustGit("init", "-b", "main")
+	mustGit("config", "user.name", "Test")
+	mustGit("config", "user.email", "test@example.com")
+
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "a.txt")
+	mustGit("commit", "-m", "initial commit")
+
+	// Create a merged branch (pointing at same commit as main)
+	mustGit("branch", "old/merged-branch")
+
+	// Create an unmerged branch with a new commit
+	mustGit("switch", "-c", "feat/unmerged")
+	if err := os.WriteFile(filepath.Join(repo, "b.txt"), []byte("work\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	mustGit("add", "b.txt")
+	mustGit("commit", "-m", "unmerged feature work")
+
+	// Switch back to main
+	mustGit("switch", "main")
+
+	const token = "unit-test-token-value-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	doReq := func(method, target string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Branches endpoint includes current first, merged flags, and commit metadata.
+	rec := doReq(http.MethodGet, "/git/branches?path="+url.QueryEscape(repo), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /git/branches, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var brResp GitBranchesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &brResp); err != nil {
+		t.Fatal(err)
+	}
+	if brResp.Current != "main" || len(brResp.Branches) != 3 {
+		t.Fatalf("unexpected branches response: %+v", brResp)
+	}
+	if !brResp.Branches[0].Current || brResp.Branches[0].Name != "main" {
+		t.Fatalf("expected current branch main first, got %+v", brResp.Branches[0])
+	}
+	byName := map[string]GitBranch{}
+	for _, b := range brResp.Branches {
+		byName[b.Name] = b
+	}
+	if !byName["old/merged-branch"].Merged {
+		t.Fatalf("expected old/merged-branch to be marked merged: %+v", byName["old/merged-branch"])
+	}
+	if byName["feat/unmerged"].Merged {
+		t.Fatalf("expected feat/unmerged not to be marked merged: %+v", byName["feat/unmerged"])
+	}
+	if byName["feat/unmerged"].LastCommitSubject != "unmerged feature work" || byName["feat/unmerged"].LastCommitTime == "" {
+		t.Fatalf("expected commit metadata on feat/unmerged: %+v", byName["feat/unmerged"])
+	}
+
+	// 2. Deleting current branch is rejected with 400.
+	rec = doReq(http.MethodPost, "/git/branch/delete", gitDeleteBranchRequest{Path: repo, Branch: "main"})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 deleting current branch, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Safe delete succeeds on merged branch.
+	rec = doReq(http.MethodPost, "/git/branch/delete", gitDeleteBranchRequest{Path: repo, Branch: "old/merged-branch"})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 deleting merged branch, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Safe delete on unmerged branch returns 409 Conflict.
+	rec = doReq(http.MethodPost, "/git/branch/delete", gitDeleteBranchRequest{Path: repo, Branch: "feat/unmerged"})
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 deleting unmerged branch without force, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 5. Force delete removes unmerged branch.
+	rec = doReq(http.MethodPost, "/git/branch/delete", gitDeleteBranchRequest{Path: repo, Branch: "feat/unmerged", Force: true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 force-deleting unmerged branch, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 6. Read-only mode blocks branch deletion.
+	roSrv := NewServer(NewTmuxClient("unused"), token, ServerConfig{ReadOnly: true})
+	roBody, _ := json.Marshal(gitDeleteBranchRequest{Path: repo, Branch: "other"})
+	roReq := httptest.NewRequest(http.MethodPost, "/git/branch/delete", bytes.NewReader(roBody))
+	roReq.Header.Set("Authorization", "Bearer "+token)
+	roRec := httptest.NewRecorder()
+	roSrv.Handler().ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 in read-only mode, got %d", roRec.Code)
+	}
+}
+
+func TestUnitSummarizeGitSyncOutput(t *testing.T) {
+	pushNew := `Enumerating objects: 12, done.
+Counting objects: 100% (12/12), done.
+remote: Create a pull request for 'feat/ui' on GitHub by visiting:
+remote:      https://github.com/contention/runnel/pull/new/feat/ui
+To github.com:contention/runnel.git
+ * [new branch]      HEAD -> feat/ui`
+	summary, link := summarizeGitSyncOutput(true, pushNew)
+	if summary != "Published branch feat/ui" {
+		t.Fatalf("unexpected push new summary: %q", summary)
+	}
+	if link != "https://github.com/contention/runnel/pull/new/feat/ui" {
+		t.Fatalf("unexpected PR link: %q", link)
+	}
+
+	pushFF := "To github.com:contention/runnel.git\n   1a2b3c4..5d6e7f8  main -> main"
+	summary, link = summarizeGitSyncOutput(true, pushFF)
+	if summary != "Pushed to main" || link != "" {
+		t.Fatalf("unexpected push ff summary=%q link=%q", summary, link)
+	}
+
+	summary, _ = summarizeGitSyncOutput(true, "Everything up-to-date")
+	if summary != "Everything up to date" {
+		t.Fatalf("unexpected up-to-date push summary: %q", summary)
+	}
+
+	pullStat := "Updating 1a2b3c4..5d6e7f8\nFast-forward\n git.go | 10 +++++++---\n 1 file changed, 7 insertions(+), 3 deletions(-)"
+	summary, _ = summarizeGitSyncOutput(false, pullStat)
+	if summary != "Pulled · 1 file changed, 7 insertions(+), 3 deletions(-)" {
+		t.Fatalf("unexpected pull stat summary: %q", summary)
+	}
+
+	summary, _ = summarizeGitSyncOutput(false, "Already up to date.")
+	if summary != "Already up to date" {
+		t.Fatalf("unexpected pull up-to-date summary: %q", summary)
+	}
+}
