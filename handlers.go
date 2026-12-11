@@ -255,6 +255,7 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("POST /git/pull", s.requireWritable(s.handleGitPull))
 	authed.HandleFunc("GET /git/branches", s.handleGitBranches)
 	authed.HandleFunc("POST /git/checkout", s.requireWritable(s.handleGitCheckout))
+	authed.HandleFunc("POST /git/branch/delete", s.requireWritable(s.handleGitDeleteBranch))
 	authed.HandleFunc("GET /tailscale/status", s.handleTailscaleStatus)
 	authed.HandleFunc("POST /tailscale/serve/start", s.requireWritable(s.handleTailscaleServeStart))
 	authed.HandleFunc("POST /tailscale/serve/stop", s.requireWritable(s.handleTailscaleServeStop))
