@@ -29,9 +29,10 @@ type clientControlMessage struct {
 	Lines        int    `json:"lines,omitempty"`
 	ID           string `json:"id,omitempty"`
 	Index        *int   `json:"index,omitempty"`
-	Name         string `json:"name,omitempty"`
-	Dir          string `json:"dir,omitempty"`
-	DetachOthers bool   `json:"detach_others,omitempty"`
+	Name         string   `json:"name,omitempty"`
+	Dir          string   `json:"dir,omitempty"`
+	DetachOthers bool     `json:"detach_others,omitempty"`
+	Order        []string `json:"order,omitempty"`
 }
 
 type windowsEvent struct {
@@ -574,6 +575,20 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "rename_window":
 		if err := a.server.tmux.RenameWindow(a.ctx, a.sessionID, ctrl.ID, ctrl.Index, ctrl.Name); err != nil {
+			return err
+		}
+		a.triggerRefresh()
+		return nil
+
+	case "reorder_windows":
+		if err := a.server.tmux.ReorderWindows(a.ctx, a.sessionID, ctrl.Order); err != nil {
+			return err
+		}
+		a.triggerRefresh()
+		return nil
+
+	case "close_pane":
+		if err := a.server.tmux.CloseActivePane(a.ctx, a.sessionID, ctrl.ID); err != nil {
 			return err
 		}
 		a.triggerRefresh()

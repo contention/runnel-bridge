@@ -403,6 +403,126 @@ func TestGitEndpoints(t *testing.T) {
 	doJSON(t, http.MethodPost, ts.URL+"/git/pull", token, gitSyncRequest{Path: repoDir}, http.StatusOK, nil)
 }
 
+func TestWindowPanesZoomAndReorder(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	socket := fmt.Sprintf("runnel-bridge-reorder-%d", time.Now().UnixNano())
+	tmux := NewTmuxClient(socket)
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
+	})
+
+	const token = "test-reorder-token"
+	srv := NewServer(tmux, token)
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var created Session
+	doJSON(t, http.MethodPost, ts.URL+"/sessions", token, map[string]string{"name": "work"}, http.StatusCreated, &created)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/sessions/work/attach?cols=80&rows=24"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	windowsCh := make(chan windowsEvent, 32)
+	go func() {
+		for {
+			msgType, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if msgType == websocket.MessageText {
+				var evt windowsEvent
+				if json.Unmarshal(data, &evt) == nil && evt.Type == "windows" {
+					windowsCh <- evt
+				}
+			}
+		}
+	}()
+
+	initial := waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 1 })
+	if initial[0].Panes != 1 || initial[0].Zoomed {
+		t.Fatalf("expected 1 unzoomed pane initially, got %+v", initial[0])
+	}
+
+	// Split the active pane and verify pane count updates to 2.
+	if out, err := exec.Command("tmux", "-L", socket, "split-window", "-t", initial[0].ID).CombinedOutput(); err != nil {
+		t.Fatalf("split-window failed: %v (%s)", err, string(out))
+	}
+	afterSplit := waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 1 && w[0].Panes == 2 && !w[0].Zoomed })
+	if afterSplit[0].Panes != 2 || afterSplit[0].Zoomed {
+		t.Fatalf("expected 2 unzoomed panes after split, got %+v", afterSplit[0])
+	}
+
+	// Zoom the active pane and verify zoomed becomes true.
+	if out, err := exec.Command("tmux", "-L", socket, "resize-pane", "-Z", "-t", initial[0].ID).CombinedOutput(); err != nil {
+		t.Fatalf("resize-pane -Z failed: %v (%s)", err, string(out))
+	}
+	_ = waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 1 && w[0].Panes == 2 && w[0].Zoomed })
+
+	// Create two additional windows so we have 3 windows to reorder.
+	sendJSON(t, ctx, conn, map[string]any{"type": "new_window", "name": "second"})
+	_ = waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 2 })
+	sendJSON(t, ctx, conn, map[string]any{"type": "new_window", "name": "third"})
+	three := waitWindows(t, windowsCh, func(w []Window) bool { return len(w) == 3 })
+
+	activeBeforeReorder := three[2].ID // "third" is active after new_window
+	desiredOrder := []string{three[2].ID, three[0].ID, three[1].ID}
+	sendJSON(t, ctx, conn, map[string]any{
+		"type":  "reorder_windows",
+		"order": desiredOrder,
+	})
+
+	reordered := waitWindows(t, windowsCh, func(w []Window) bool {
+		return len(w) == 3 &&
+			w[0].ID == desiredOrder[0] &&
+			w[1].ID == desiredOrder[1] &&
+			w[2].ID == desiredOrder[2]
+	})
+	if reordered[0].Name != "third" || !reordered[0].Active || !reordered[1].Zoomed || reordered[1].Panes != 2 {
+		t.Fatalf("unexpected reordered windows metadata: %+v", reordered)
+	}
+
+	// Reorder again moving an INACTIVE window into the active window's slot (index 0) and
+	// verify the active window ("third") stays active and does not jump to another tab.
+	secondOrder := []string{reordered[1].ID, reordered[2].ID, reordered[0].ID}
+	sendJSON(t, ctx, conn, map[string]any{
+		"type":  "reorder_windows",
+		"order": secondOrder,
+	})
+	reordered2 := waitWindows(t, windowsCh, func(w []Window) bool {
+		return len(w) == 3 &&
+			w[0].ID == secondOrder[0] &&
+			w[1].ID == secondOrder[1] &&
+			w[2].ID == secondOrder[2]
+	})
+	if reordered2[2].ID != activeBeforeReorder || !reordered2[2].Active || reordered2[0].Active || reordered2[1].Active {
+		t.Fatalf("expected active window %s to remain active after reorder, got %+v", activeBeforeReorder, reordered2)
+	}
+
+	// Close the active pane in the 2-pane window and verify pane count returns to 1.
+	sendJSON(t, ctx, conn, map[string]any{
+		"type": "close_pane",
+		"id":   reordered2[0].ID,
+	})
+	afterClosePane := waitWindows(t, windowsCh, func(w []Window) bool {
+		return len(w) == 3 && w[0].ID == reordered2[0].ID && w[0].Panes == 1 && !w[0].Zoomed
+	})
+	if afterClosePane[0].Panes != 1 || afterClosePane[0].Zoomed {
+		t.Fatalf("expected 1 unzoomed pane after close_pane, got %+v", afterClosePane[0])
+	}
+}
+
 func doJSON(t *testing.T, method, url, token string, body any, wantStatus int, out any) {
 	t.Helper()
 	var buf bytes.Buffer
