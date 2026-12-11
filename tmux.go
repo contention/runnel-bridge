@@ -577,6 +577,84 @@ func (c *TmuxClient) SetSessionStatus(ctx context.Context, sessionRef, value str
 	return nil
 }
 
+// SessionWindowSizeOption reads the session-local `window-size` option (if explicitly set).
+func (c *TmuxClient) SessionWindowSizeOption(ctx context.Context, sessionRef string) (value string, isLocal bool, err error) {
+	target, err := c.resolveOptionTarget(ctx, sessionRef)
+	if err != nil {
+		return "", false, err
+	}
+	out, _, err := c.run(ctx, "show-option", "-q", "-t", target, "window-size")
+	if err != nil {
+		return "", false, nil
+	}
+	fields := strings.Fields(strings.TrimSpace(out))
+	if len(fields) >= 2 {
+		return fields[1], true, nil
+	}
+	return "", false, nil
+}
+
+// SetSessionWindowSize sets or unsets the session-local `window-size` option.
+func (c *TmuxClient) SetSessionWindowSize(ctx context.Context, sessionRef, value string, unset bool) error {
+	target, err := c.resolveOptionTarget(ctx, sessionRef)
+	if err != nil {
+		return err
+	}
+	if unset {
+		_, stderr, err := c.run(ctx, "set-option", "-qu", "-t", target, "window-size")
+		if err != nil && !isNoServerError(stderr) && !isNotFoundError(stderr) && !isUnsetOptionError(stderr) {
+			return fmt.Errorf("tmux unset window-size: %s: %w", strings.TrimSpace(stderr), err)
+		}
+		return nil
+	}
+	_, stderr, err := c.run(ctx, "set-option", "-t", target, "window-size", value)
+	if err != nil && !isNoServerError(stderr) && !isNotFoundError(stderr) {
+		return fmt.Errorf("tmux set window-size: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+// ClearWindowLocalSizeOverride unsets any window-local `window-size` (such as `manual` or `smallest`)
+// on the active window so it inherits `window-size latest` and fills the attached client's screen.
+func (c *TmuxClient) ClearWindowLocalSizeOverride(ctx context.Context, sessionRef string) error {
+	target, err := sessionTarget(sessionRef)
+	if err != nil {
+		return err
+	}
+	_, stderr, err := c.run(ctx, "set-window-option", "-qu", "-t", target, "window-size")
+	if err != nil && !isNoServerError(stderr) && !isNotFoundError(stderr) && !isUnsetOptionError(stderr) {
+		return fmt.Errorf("tmux unset window-size: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
+}
+
+// DetachOtherSessionClients detaches all other tmux clients currently attached to sessionRef
+// while leaving keepTTY (and clients attached to other sessions) untouched.
+func (c *TmuxClient) DetachOtherSessionClients(ctx context.Context, sessionRef, keepTTY string) (int, error) {
+	target, err := sessionTarget(sessionRef)
+	if err != nil {
+		return 0, err
+	}
+	out, stderr, err := c.run(ctx, "list-clients", "-t", target, "-F", "#{client_tty}")
+	if err != nil {
+		if isNoServerError(stderr) || isNotFoundError(stderr) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("tmux list-clients: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	detached := 0
+	for _, tty := range splitNonEmptyLines(out) {
+		tty = strings.TrimSpace(tty)
+		if tty == "" || tty == keepTTY {
+			continue
+		}
+		if _, _, dErr := c.run(ctx, "detach-client", "-t", tty); dErr == nil {
+			detached++
+		}
+	}
+	return detached, nil
+}
+
 // Scroll scrolls an alternate-screen app (vim, less, htop) by sending Up/Down keys,
 // or scrolls an existing copy-mode pane if already in copy-mode. It deliberately does NOT
 // enter copy-mode on normal panes, which use native client-side scrollback instead.

@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/coder/websocket"
@@ -22,14 +23,15 @@ import (
 
 // clientControlMessage represents JSON commands sent from the iOS app over WebSocket text frames.
 type clientControlMessage struct {
-	Type  string `json:"type"`
-	Cols  uint16 `json:"cols,omitempty"`
-	Rows  uint16 `json:"rows,omitempty"`
-	Lines int    `json:"lines,omitempty"`
-	ID    string `json:"id,omitempty"`
-	Index *int   `json:"index,omitempty"`
-	Name  string `json:"name,omitempty"`
-	Dir   string `json:"dir,omitempty"`
+	Type         string `json:"type"`
+	Cols         uint16 `json:"cols,omitempty"`
+	Rows         uint16 `json:"rows,omitempty"`
+	Lines        int    `json:"lines,omitempty"`
+	ID           string `json:"id,omitempty"`
+	Index        *int   `json:"index,omitempty"`
+	Name         string `json:"name,omitempty"`
+	Dir          string `json:"dir,omitempty"`
+	DetachOthers bool   `json:"detach_others,omitempty"`
 }
 
 type windowsEvent struct {
@@ -76,6 +78,10 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 
 	cols := parseDim(r.URL.Query().Get("cols"), 80, 20, 500)
 	rows := parseDim(r.URL.Query().Get("rows"), 24, 5, 200)
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	if len(clientID) > 128 {
+		clientID = clientID[:128]
+	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin validated above; route protected by bearer auth.
@@ -93,8 +99,28 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
-	// Hide tmux's redundant status bar while the iOS client is attached,
-	// restoring the session's previous setting when the last client disconnects.
+	// Evict any lingering zombie PTY from the same client before attaching a new one
+	// so tmux never sees two competing clients from the same device.
+	as := &attachSession{
+		server:      s,
+		sessionID:   sessionID,
+		initialName: sessionName,
+		clientID:    clientID,
+		conn:        conn,
+		ctx:         ctx,
+		cancel:      cancel,
+		done:        make(chan struct{}),
+		cols:        cols,
+		rows:        rows,
+		refreshCh:   make(chan struct{}, 1),
+		scrollCh:    make(chan struct{}, 1),
+	}
+	defer close(as.done)
+	s.evictClientSession(clientID, as)
+	defer s.unregisterClientSession(clientID, as)
+
+	// Hide tmux's redundant status bar and set `window-size latest` while attached,
+	// restoring the session's previous settings when the last client disconnects.
 	s.acquireHiddenStatus(ctx, sessionID)
 	defer s.releaseHiddenStatus(sessionID)
 
@@ -105,25 +131,16 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	}
 	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
 
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Cols: cols, Rows: rows})
+	ptmx, slaveTTY, err := startPTYWithSize(cmd, cols, rows)
 	if err != nil {
 		slog.Error("pty start error", "session", sessionName, "err", err)
 		_ = conn.Close(websocket.StatusInternalError, "failed to attach to tmux")
 		return
 	}
 
-	as := &attachSession{
-		server:      s,
-		sessionID:   sessionID,
-		initialName: sessionName,
-		conn:        conn,
-		cmd:         cmd,
-		ptmx:        ptmx,
-		ctx:         ctx,
-		cancel:      cancel,
-		refreshCh:   make(chan struct{}, 1),
-		scrollCh:    make(chan struct{}, 1),
-	}
+	as.cmd = cmd
+	as.ptmx = ptmx
+	as.slaveTTY = slaveTTY
 	as.lastActivity.Store(time.Now().UnixNano())
 	defer func() {
 		as.cleanupPTY()
@@ -133,15 +150,50 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	as.run()
 }
 
+func startPTYWithSize(cmd *exec.Cmd, cols, rows uint16) (*os.File, string, error) {
+	ptmx, tty, err := pty.Open()
+	if err != nil {
+		return nil, "", err
+	}
+	defer func() { _ = tty.Close() }()
+
+	slaveName := tty.Name()
+	if err := pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows}); err != nil {
+		_ = ptmx.Close()
+		return nil, "", err
+	}
+
+	cmd.Stdin = tty
+	cmd.Stdout = tty
+	cmd.Stderr = tty
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setsid:  true,
+		Setctty: true,
+		Ctty:    0,
+	}
+	if err := cmd.Start(); err != nil {
+		_ = ptmx.Close()
+		return nil, "", err
+	}
+	return ptmx, slaveName, nil
+}
+
 type attachSession struct {
 	server      *Server
 	sessionID   string
 	initialName string
+	clientID    string
+	slaveTTY    string
 	conn        *websocket.Conn
 	cmd         *exec.Cmd
 	ptmx        *os.File
 	ctx         context.Context
 	cancel      context.CancelFunc
+	done        chan struct{}
+
+	sizeMu sync.Mutex
+	cols   uint16
+	rows   uint16
 
 	writeMu     sync.Mutex
 	cleanupOnce sync.Once
@@ -154,10 +206,29 @@ type attachSession struct {
 	scrollCh           chan struct{}
 }
 
+func (a *attachSession) forcePTYRedraw(cols, rows uint16) error {
+	if a.ptmx == nil {
+		return nil
+	}
+	// Briefly nudge width by 1 column before restoring target dimensions so the kernel
+	// guarantees a SIGWINCH to tmux even if the PTY already had these dimensions.
+	nudgeCols := cols
+	if cols > 10 {
+		nudgeCols = cols - 1
+	} else {
+		nudgeCols = cols + 1
+	}
+	_ = pty.Setsize(a.ptmx, &pty.Winsize{Cols: nudgeCols, Rows: rows})
+	time.Sleep(20 * time.Millisecond)
+	return pty.Setsize(a.ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+}
+
 func (a *attachSession) cleanupPTY() {
 	a.cleanupOnce.Do(func() {
-		_ = a.ptmx.Close()
-		if a.cmd.Process != nil {
+		if a.ptmx != nil {
+			_ = a.ptmx.Close()
+		}
+		if a.cmd != nil && a.cmd.Process != nil {
 			_ = a.cmd.Process.Kill()
 		}
 	})
@@ -373,7 +444,7 @@ func (a *attachSession) pollLoop() {
 }
 
 func (a *attachSession) keepaliveLoop() {
-	ticker := time.NewTicker(25 * time.Second)
+	ticker := time.NewTicker(12 * time.Second)
 	defer ticker.Stop()
 
 	for {
@@ -381,7 +452,7 @@ func (a *attachSession) keepaliveLoop() {
 		case <-a.ctx.Done():
 			return
 		case <-ticker.C:
-			pingCtx, pingCancel := context.WithTimeout(a.ctx, 10*time.Second)
+			pingCtx, pingCancel := context.WithTimeout(a.ctx, 5*time.Second)
 			err := a.conn.Ping(pingCtx)
 			pingCancel()
 			if err != nil {
@@ -445,15 +516,45 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 			return errors.New("resize dimensions out of bounds")
 		}
 		a.markActive()
+		a.sizeMu.Lock()
+		a.cols = ctrl.Cols
+		a.rows = ctrl.Rows
+		a.sizeMu.Unlock()
 		return pty.Setsize(a.ptmx, &pty.Winsize{
 			Cols: ctrl.Cols,
 			Rows: ctrl.Rows,
 		})
 
+	case "fit_screen":
+		a.markActive()
+		a.sizeMu.Lock()
+		cols, rows := a.cols, a.rows
+		if ctrl.Cols >= 10 && ctrl.Cols <= 500 {
+			cols = ctrl.Cols
+			a.cols = cols
+		}
+		if ctrl.Rows >= 3 && ctrl.Rows <= 200 {
+			rows = ctrl.Rows
+			a.rows = rows
+		}
+		a.sizeMu.Unlock()
+
+		if ctrl.DetachOthers {
+			_, _ = a.server.tmux.DetachOtherSessionClients(a.ctx, a.sessionID, a.slaveTTY)
+		}
+		_ = a.server.tmux.SetSessionWindowSize(a.ctx, a.sessionID, "latest", false)
+		_ = a.server.tmux.ClearWindowLocalSizeOverride(a.ctx, a.sessionID)
+		return a.forcePTYRedraw(cols, rows)
+
 	case "select_window":
 		if err := a.server.tmux.SelectWindow(a.ctx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
 		}
+		_ = a.server.tmux.ClearWindowLocalSizeOverride(a.ctx, a.sessionID)
+		a.sizeMu.Lock()
+		cols, rows := a.cols, a.rows
+		a.sizeMu.Unlock()
+		_ = pty.Setsize(a.ptmx, &pty.Winsize{Cols: cols, Rows: rows})
 		a.triggerRefresh()
 		return nil
 

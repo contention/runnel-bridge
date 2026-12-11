@@ -28,10 +28,12 @@ type HealthResponse struct {
 }
 
 type savedStatusState struct {
-	mu        sync.Mutex
-	count     int
-	hadLocal  bool
-	prevValue string
+	mu                 sync.Mutex
+	count              int
+	hadLocal           bool
+	prevValue          string
+	hadLocalWindowSize bool
+	prevWindowSize     string
 }
 
 type Server struct {
@@ -45,16 +47,19 @@ type Server struct {
 	statusMu    sync.Mutex
 	statusSaves map[string]*savedStatusState
 
+	clientsMu      sync.Mutex
+	clientSessions map[string]*attachSession
+
 	activeWS sync.WaitGroup
 
 	rootsCacheMu     sync.Mutex
 	cachedQuickRoots []DirEntry
 	rootsCachedAt    time.Time
 
-	tmuxCheckMu      sync.Mutex
-	cachedTmuxOK     bool
-	cachedTmuxVer    string
-	tmuxCheckedAt    time.Time
+	tmuxCheckMu   sync.Mutex
+	cachedTmuxOK  bool
+	cachedTmuxVer string
+	tmuxCheckedAt time.Time
 }
 
 func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
@@ -79,13 +84,48 @@ func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
 	}
 
 	return &Server{
-		tmux:         tmux,
-		tailscale:    tsClient,
-		token:        token,
-		cfg:          cfg,
-		allowedRoots: resolvedRoots,
-		statusSaves:  make(map[string]*savedStatusState),
+		tmux:           tmux,
+		tailscale:      tsClient,
+		token:          token,
+		cfg:            cfg,
+		allowedRoots:   resolvedRoots,
+		statusSaves:    make(map[string]*savedStatusState),
+		clientSessions: make(map[string]*attachSession),
 	}
+}
+
+// evictClientSession cancels any lingering attachSession for the same mobile clientID
+// and waits briefly for its PTY to close so tmux never retains a ghost duplicate client.
+func (s *Server) evictClientSession(clientID string, replacement *attachSession) {
+	if clientID == "" {
+		return
+	}
+	s.clientsMu.Lock()
+	prev := s.clientSessions[clientID]
+	if replacement != nil {
+		s.clientSessions[clientID] = replacement
+	}
+	s.clientsMu.Unlock()
+
+	if prev != nil && prev != replacement {
+		prev.cancel()
+		prev.cleanupPTY()
+		select {
+		case <-prev.done:
+		case <-time.After(1 * time.Second):
+		}
+	}
+}
+
+func (s *Server) unregisterClientSession(clientID string, as *attachSession) {
+	if clientID == "" {
+		return
+	}
+	s.clientsMu.Lock()
+	if cur, ok := s.clientSessions[clientID]; ok && cur == as {
+		delete(s.clientSessions, clientID)
+	}
+	s.clientsMu.Unlock()
 }
 
 func (s *Server) WaitActiveConnections(ctx context.Context) {
@@ -111,8 +151,8 @@ func (s *Server) getOrCreateStatusState(sessionID string) *savedStatusState {
 	return st
 }
 
-// acquireHiddenStatus hides the tmux status bar for sessionID on the first attached
-// client, serializing tmux calls per-session rather than holding the global map lock.
+// acquireHiddenStatus hides the tmux status bar and sets `window-size latest` for
+// sessionID on the first attached client, serializing tmux calls per-session.
 func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
 	st := s.getOrCreateStatusState(sessionID)
 	st.mu.Lock()
@@ -120,13 +160,19 @@ func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
 
 	if st.count > 0 {
 		st.count++
+		_ = s.tmux.ClearWindowLocalSizeOverride(ctx, sessionID)
 		return
 	}
 	prevVal, hadLocal, _ := s.tmux.SessionStatusOption(ctx, sessionID)
+	prevWS, hadLocalWS, _ := s.tmux.SessionWindowSizeOption(ctx, sessionID)
 	st.hadLocal = hadLocal
 	st.prevValue = prevVal
+	st.hadLocalWindowSize = hadLocalWS
+	st.prevWindowSize = prevWS
 	st.count = 1
 	_ = s.tmux.SetSessionStatus(ctx, sessionID, "off", false)
+	_ = s.tmux.SetSessionWindowSize(ctx, sessionID, "latest", false)
+	_ = s.tmux.ClearWindowLocalSizeOverride(ctx, sessionID)
 }
 
 func (s *Server) releaseHiddenStatus(sessionID string) {
@@ -149,11 +195,14 @@ func (s *Server) releaseHiddenStatus(sessionID string) {
 	}
 	savedVal := st.prevValue
 	savedHadLocal := st.hadLocal
+	savedWS := st.prevWindowSize
+	savedHadLocalWS := st.hadLocalWindowSize
 	st.mu.Unlock()
 
 	restoreCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	_ = s.tmux.SetSessionStatus(restoreCtx, sessionID, savedVal, !savedHadLocal)
+	_ = s.tmux.SetSessionWindowSize(restoreCtx, sessionID, savedWS, !savedHadLocalWS)
 
 	// Clean up idle entry if no new client acquired it in the meantime.
 	s.statusMu.Lock()
