@@ -53,9 +53,11 @@ go build -o runnel-bridge .
 | `--token-file` | `BRIDGE_TOKEN` | `~/.config/runnel-bridge/token` or ephemeral | Read bearer token from a file, env var, or persisted config file. |
 | `--socket` | `TMUX_SOCKET` | default server | Optional `tmux -L <socket>` server name. |
 | `--tls-cert`, `--tls-key` | — | off | Enable native HTTPS/WSS when both paths are supplied. |
-| `--fs-root` | `BRIDGE_FS_ROOTS` | unrestricted | Optional comma-separated root directories allowed for `/fs/*` and `/git/*`. |
-| `--read-only` | — | `false` | Disable `PUT /fs/file`, mutating `/git/*`, and `/tailscale/serve/*` endpoints. |
+| `--fs-root` | `BRIDGE_FS_ROOTS` | unrestricted | Optional comma-separated root directories allowed for `/fs/*`, `/git/*`, and session directories. |
+| `--read-only` | — | `false` | Disable `PUT /fs/file`, mutating `/git/*`, `/tailscale/serve/*`, session mutations, and interactive PTY writes (`tmux attach -r`). |
 | `--allow-query-token` | — | `false` | Opt-in legacy `?token=` query parameter auth (disabled by default; prefer `Authorization: Bearer`). |
+| `--trust-proxy` | — | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers from loopback reverse proxies for per-client rate limiting. |
+| `--disable-funnel` | — | `false` | Disallow exposing local ports publicly via Tailscale Funnel (`funnel: true`). |
 
 ## API
 
@@ -83,10 +85,10 @@ All routes except `GET /health` require `Authorization: Bearer <token>` (failed 
 - `PUT /fs/file` — atomic conflict-checked save (`{"path":"...","content":"...","expected_sha256":"...","force":false}`)
 
 ### Git
-- `GET /git/status?path=...` — repo status (`--porcelain=v2 -z`), branch/ahead/behind, and recent 10 commits
+- `GET /git/status?path=...` — repo status (`--porcelain=v2 -z`), branch/ahead/behind, and recent 20 commits
 - `GET /git/diff?path=...&file=...&staged=1&untracked=1&commit=...` — bounded UTF-8-safe diff (up to 1 MB)
 - `GET /git/branches?path=...` — list local branches
-- `POST /git/stage`, `POST /git/unstage`, `POST /git/discard`, `POST /git/commit`, `POST /git/push`, `POST /git/pull`, `POST /git/checkout`
+- `POST /git/stage`, `POST /git/unstage`, `POST /git/discard`, `POST /git/commit`, `POST /git/push`, `POST /git/pull`, `POST /git/checkout`, `POST /git/branch/delete`
 
 ### Tailscale
 - `GET /tailscale/status` — tailnet status, MagicDNS hostname, Tailscale IPs, active `tailscale serve`/`funnel` routes, and detected listening local ports

@@ -15,12 +15,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const defaultTailscaleTimeout = 15 * time.Second
 
-var validServePathRe = regexp.MustCompile(`^/[a-zA-Z0-9._~:/?#\[\]@!$&'()*+,;=%-]*$`)
+var validServePathRe = regexp.MustCompile(`^/[a-zA-Z0-9._~:@!$&'()*+,;=%/-]*$`)
 
 // TailscaleRoute represents an active `tailscale serve` or `tailscale funnel` route.
 type TailscaleRoute struct {
@@ -82,10 +83,11 @@ type tailscaleActionResponse struct {
 
 // TailscaleClient wraps the local `tailscale` CLI with injectable command execution for unit tests.
 type TailscaleClient struct {
-	findBinary   func() (string, error)
-	runCmd       func(ctx context.Context, bin string, args ...string) (string, string, error)
-	listPorts    func(ctx context.Context) []ListeningPort
-	excludePorts map[int]bool
+	findBinary    func() (string, error)
+	runCmd        func(ctx context.Context, bin string, args ...string) (string, string, error)
+	listPorts     func(ctx context.Context) []ListeningPort
+	excludePorts  map[int]bool
+	disableFunnel bool
 }
 
 func NewTailscaleClient(excludePorts ...int) *TailscaleClient {
@@ -129,6 +131,7 @@ func runTailscaleCommand(ctx context.Context, bin string, args ...string) (strin
 		defer cancel()
 	}
 	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = cleanSubprocessEnv()
 	outBuf := newLimitedBuffer(256 * 1024)
 	errBuf := newLimitedBuffer(64 * 1024)
 	cmd.Stdout = outBuf
@@ -171,13 +174,39 @@ type rawServeStatus struct {
 }
 
 func (c *TailscaleClient) Status(ctx context.Context) TailscaleStatusResponse {
+	return c.status(ctx, true, true)
+}
+
+// HostInfo queries only `tailscale status --json` (skipping port detection and
+// `tailscale serve status`), avoiding unnecessary subprocesses during pairing host discovery.
+func (c *TailscaleClient) HostInfo(ctx context.Context) TailscaleStatusResponse {
+	return c.status(ctx, false, false)
+}
+
+func (c *TailscaleClient) status(ctx context.Context, includePorts, includeServe bool) TailscaleStatusResponse {
 	resp := TailscaleStatusResponse{
 		Routes:         []TailscaleRoute{},
-		ListeningPorts: c.filteredListeningPorts(ctx),
+		ListeningPorts: []ListeningPort{},
+	}
+
+	var (
+		portsWg sync.WaitGroup
+		ports   []ListeningPort
+	)
+	if includePorts {
+		portsWg.Add(1)
+		go func() {
+			defer portsWg.Done()
+			ports = c.filteredListeningPorts(ctx)
+		}()
 	}
 
 	bin, err := c.findBinary()
 	if err != nil {
+		portsWg.Wait()
+		if includePorts {
+			resp.ListeningPorts = ports
+		}
 		resp.Installed = false
 		resp.Error = "Tailscale CLI is not installed on this host."
 		if runtime.GOOS == "darwin" {
@@ -190,6 +219,10 @@ func (c *TailscaleClient) Status(ctx context.Context) TailscaleStatusResponse {
 	resp.Installed = true
 
 	stdout, stderr, err := c.runCmd(ctx, bin, "status", "--json")
+	portsWg.Wait()
+	if includePorts {
+		resp.ListeningPorts = ports
+	}
 	if err != nil {
 		msg, hint := classifyTailscaleError(stderr, err)
 		resp.Error = msg
@@ -228,7 +261,7 @@ func (c *TailscaleClient) Status(ctx context.Context) TailscaleStatusResponse {
 		return resp
 	}
 
-	if resp.Running {
+	if includeServe && resp.Running {
 		serveOut, serveErrStr, serveErr := c.runCmd(ctx, bin, "serve", "status", "--json")
 		if serveErr != nil {
 			msg, hint := classifyTailscaleError(serveErrStr, serveErr)
@@ -249,29 +282,35 @@ func (c *TailscaleClient) Status(ctx context.Context) TailscaleStatusResponse {
 	return resp
 }
 
-func (c *TailscaleClient) StartServe(ctx context.Context, req tailscaleServeStartRequest) (string, string, error) {
+func (c *TailscaleClient) StartServe(ctx context.Context, req tailscaleServeStartRequest) (string, error) {
 	if req.Port < 1 || req.Port > 65535 {
-		return "", "", errors.New("port must be between 1 and 65535")
+		return "", errors.New("port must be between 1 and 65535")
+	}
+	if c.excludePorts[req.Port] {
+		return "", errors.New("cannot expose the bridge's own listen port via Tailscale Serve or Funnel")
+	}
+	if req.Funnel && c.disableFunnel {
+		return "", errors.New("Tailscale Funnel is disabled by server configuration")
 	}
 	httpsPort := req.HTTPSPort
 	if httpsPort == 0 {
 		httpsPort = 443
 	}
 	if httpsPort < 1 || httpsPort > 65535 {
-		return "", "", errors.New("https_port must be between 1 and 65535")
+		return "", errors.New("https_port must be between 1 and 65535")
 	}
 	if req.Funnel && httpsPort != 443 && httpsPort != 8443 && httpsPort != 10000 {
-		return "", "", errors.New("Tailscale Funnel only supports HTTPS ports 443, 8443, or 10000")
+		return "", errors.New("Tailscale Funnel only supports HTTPS ports 443, 8443, or 10000")
 	}
 
 	cleanPath, err := normalizeServePath(req.Path)
 	if err != nil {
-		return "", "", err
+		return "", err
 	}
 
 	bin, err := c.findBinary()
 	if err != nil {
-		return "", "", errors.New("tailscale CLI is not installed on this host")
+		return "", errors.New("tailscale CLI is not installed on this host")
 	}
 
 	subcmd := "serve"
@@ -290,12 +329,12 @@ func (c *TailscaleClient) StartServe(ctx context.Context, req tailscaleServeStar
 	if runErr != nil {
 		msg, hint := classifyTailscaleError(stderr+"\n"+stdout, runErr)
 		if hint != "" {
-			return combined, "", fmt.Errorf("%s %s", msg, hint)
+			return combined, fmt.Errorf("%s %s", msg, hint)
 		}
-		return combined, "", errors.New(msg)
+		return combined, errors.New(msg)
 	}
 
-	return combined, buildServedURL("", httpsPort, cleanPath), nil
+	return combined, nil
 }
 
 func (c *TailscaleClient) StopServe(ctx context.Context, req tailscaleServeStopRequest) (string, error) {
@@ -330,7 +369,11 @@ func (c *TailscaleClient) StopServe(ctx context.Context, req tailscaleServeStopR
 		return "", err
 	}
 
-	args := []string{"serve", fmt.Sprintf("--https=%d", httpsPort)}
+	subcmd := "serve"
+	if req.Funnel {
+		subcmd = "funnel"
+	}
+	args := []string{subcmd, fmt.Sprintf("--https=%d", httpsPort)}
 	if cleanPath != "/" {
 		args = append(args, "--set-path="+cleanPath)
 	}
@@ -557,7 +600,7 @@ func (s *Server) handleTailscaleServeStart(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	out, _, err := s.tailscale.StartServe(r.Context(), req)
+	out, err := s.tailscale.StartServe(r.Context(), req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -609,6 +652,7 @@ func detectListeningPorts(ctx context.Context) []ListeningPort {
 	case "darwin":
 		if bin, err := exec.LookPath("lsof"); err == nil {
 			cmd := exec.CommandContext(ctx, bin, "-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcn")
+			cmd.Env = cleanSubprocessEnv()
 			outBuf := newLimitedBuffer(128 * 1024)
 			cmd.Stdout = outBuf
 			if cmd.Run() == nil || outBuf.buf.Len() > 0 {
@@ -618,6 +662,7 @@ func detectListeningPorts(ctx context.Context) []ListeningPort {
 	case "linux":
 		if bin, err := exec.LookPath("ss"); err == nil {
 			cmd := exec.CommandContext(ctx, bin, "-tlnpH")
+			cmd.Env = cleanSubprocessEnv()
 			outBuf := newLimitedBuffer(128 * 1024)
 			cmd.Stdout = outBuf
 			if cmd.Run() == nil && outBuf.buf.Len() > 0 {
@@ -743,7 +788,11 @@ func parseProcNetTCP(output string) []ListeningPort {
 
 func extractAddressPort(raw string) (string, int) {
 	// Handle formats like "127.0.0.1:3000", "[::1]:3000", "*:8080", "127.0.0.1:3000 (LISTEN)"
-	clean := strings.Fields(raw)[0]
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return "", 0
+	}
+	clean := fields[0]
 	idx := strings.LastIndex(clean, ":")
 	if idx < 0 || idx == len(clean)-1 {
 		return "", 0

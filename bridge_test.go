@@ -523,6 +523,113 @@ func TestWindowPanesZoomAndReorder(t *testing.T) {
 	}
 }
 
+func TestCrossSessionWindowIsolationAndReadOnlyWS(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	socket := fmt.Sprintf("runnel-bridge-iso-%d", time.Now().UnixNano())
+	tmux := NewTmuxClient(socket)
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Create two distinct sessions ("alpha" and "beta").
+	if _, err := tmux.NewSession(ctx, "alpha", ""); err != nil {
+		t.Fatalf("create alpha: %v", err)
+	}
+	if _, err := tmux.NewSession(ctx, "beta", ""); err != nil {
+		t.Fatalf("create beta: %v", err)
+	}
+	betaWins, err := tmux.ListWindows(ctx, "beta")
+	if err != nil || len(betaWins) == 0 {
+		t.Fatalf("list beta windows: %v (%+v)", err, betaWins)
+	}
+	betaWinID := betaWins[0].ID
+
+	// 1. Attempting to close/rename/select/close_pane on beta's @windowID from alpha must fail.
+	if err := tmux.CloseWindow(ctx, "alpha", betaWinID, nil); err == nil {
+		t.Fatalf("expected cross-session CloseWindow to be rejected")
+	}
+	if err := tmux.RenameWindow(ctx, "alpha", betaWinID, nil, "pwned"); err == nil {
+		t.Fatalf("expected cross-session RenameWindow to be rejected")
+	}
+	if err := tmux.CloseActivePane(ctx, "alpha", betaWinID); err == nil {
+		t.Fatalf("expected cross-session CloseActivePane to be rejected")
+	}
+	// Verify beta's window is still intact.
+	afterBeta, err := tmux.ListWindows(ctx, "beta")
+	if err != nil || len(afterBeta) != 1 || afterBeta[0].ID != betaWinID {
+		t.Fatalf("expected beta window to remain intact, got %+v (err=%v)", afterBeta, err)
+	}
+
+	// 2. Read-only bridge rejects mutating WebSocket control frames while allowing ping/windows.
+	const token = "readonly-ws-test-token-1234567890"
+	roSrv := NewServer(tmux, token, ServerConfig{ReadOnly: true})
+	ts := httptest.NewServer(roSrv.Handler())
+	defer ts.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/sessions/alpha/attach?cols=80&rows=24"
+	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Authorization": []string{"Bearer " + token}},
+	})
+	if err != nil {
+		t.Fatalf("ws dial failed: %v", err)
+	}
+	defer conn.CloseNow()
+
+	errCh := make(chan string, 8)
+	pongCh := make(chan struct{}, 4)
+	go func() {
+		for {
+			msgType, data, err := conn.Read(ctx)
+			if err != nil {
+				return
+			}
+			if msgType == websocket.MessageText {
+				var probe struct {
+					Type    string `json:"type"`
+					Message string `json:"message"`
+				}
+				if json.Unmarshal(data, &probe) == nil {
+					switch probe.Type {
+					case "error":
+						errCh <- probe.Message
+					case "pong":
+						pongCh <- struct{}{}
+					}
+				}
+			}
+		}
+	}()
+
+	sendJSON(t, ctx, conn, map[string]any{"type": "new_window", "name": "blocked"})
+	select {
+	case msg := <-errCh:
+		if !strings.Contains(msg, "read-only") {
+			t.Fatalf("expected read-only error, got %q", msg)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for read-only error event")
+	}
+
+	sendJSON(t, ctx, conn, map[string]any{"type": "ping"})
+	select {
+	case <-pongCh:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for pong on read-only WS")
+	}
+
+	// Confirm no new window was created in alpha.
+	alphaWins, err := tmux.ListWindows(ctx, "alpha")
+	if err != nil || len(alphaWins) != 1 {
+		t.Fatalf("expected alpha to still have 1 window, got %+v (err=%v)", alphaWins, err)
+	}
+}
+
 func doJSON(t *testing.T, method, url, token string, body any, wantStatus int, out any) {
 	t.Helper()
 	var buf bytes.Buffer

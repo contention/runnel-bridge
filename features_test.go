@@ -231,6 +231,12 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 		t.Fatalf("unexpected start args: %v", recordedCalls)
 	}
 
+	// Bridge's own excluded port cannot be served/funneled.
+	rec = doReq(http.MethodPost, "/tailscale/serve/start", tailscaleServeStartRequest{Port: 7681, Funnel: true})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when attempting to expose bridge listen port, got %d: %s", rec.Code, rec.Body.String())
+	}
+
 	// Invalid port rejected
 	rec = doReq(http.MethodPost, "/tailscale/serve/start", tailscaleServeStartRequest{Port: 99999})
 	if rec.Code != http.StatusBadRequest {
@@ -242,7 +248,7 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 		t.Fatalf("expected 400 for unsupported funnel port, got %d", rec.Code)
 	}
 
-	// Stop specific route
+	// Stop specific serve route
 	recordedCalls = nil
 	rec = doReq(http.MethodPost, "/tailscale/serve/stop", tailscaleServeStopRequest{HTTPSPort: 8443, Path: "/app"})
 	if rec.Code != http.StatusOK {
@@ -250,6 +256,33 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 	}
 	if len(recordedCalls) == 0 || strings.Join(recordedCalls[0], " ") != "serve --https=8443 --set-path=/app off" {
 		t.Fatalf("unexpected stop args: %v", recordedCalls)
+	}
+
+	// Stop specific funnel route uses `tailscale funnel ... off`
+	recordedCalls = nil
+	rec = doReq(http.MethodPost, "/tailscale/serve/stop", tailscaleServeStopRequest{HTTPSPort: 8443, Path: "/app", Funnel: true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on funnel stop, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if len(recordedCalls) == 0 || strings.Join(recordedCalls[0], " ") != "funnel --https=8443 --set-path=/app off" {
+		t.Fatalf("unexpected funnel stop args: %v", recordedCalls)
+	}
+
+	// DisableFunnel blocks funnel=true requests.
+	noFunnelSrv := NewServer(NewTmuxClient("unused"), token, ServerConfig{
+		DisableFunnel: true,
+		Tailscale: &TailscaleClient{
+			findBinary: mockTS.findBinary,
+			runCmd:     mockTS.runCmd,
+			listPorts:  mockTS.listPorts,
+		},
+	})
+	nfReq := httptest.NewRequest(http.MethodPost, "/tailscale/serve/start", strings.NewReader(`{"port":3000,"funnel":true}`))
+	nfReq.Header.Set("Authorization", "Bearer "+token)
+	nfRec := httptest.NewRecorder()
+	noFunnelSrv.Handler().ServeHTTP(nfRec, nfReq)
+	if nfRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when funnel is disabled, got %d: %s", nfRec.Code, nfRec.Body.String())
 	}
 
 	// Reset all routes
@@ -293,6 +326,17 @@ LISTEN 0 128 [::]:8080 [::]:* users:(("caddy",pid=42,fd=7))`
 	procPorts := parseProcNetTCP(procOut)
 	if len(procPorts) != 1 || procPorts[0].Port != 3000 {
 		t.Fatalf("unexpected /proc/net/tcp parse: %+v", procPorts)
+	}
+
+	// Empty / whitespace-only inputs must never panic.
+	if addr, port := extractAddressPort(""); addr != "" || port != 0 {
+		t.Fatalf("expected empty result for empty input, got %q:%d", addr, port)
+	}
+	if addr, port := extractAddressPort("   "); addr != "" || port != 0 {
+		t.Fatalf("expected empty result for whitespace input, got %q:%d", addr, port)
+	}
+	if got := parseLsofListeningPorts("p123\ncnode\nn \n"); len(got) != 0 {
+		t.Fatalf("expected 0 ports from blank lsof address line, got %+v", got)
 	}
 }
 
@@ -363,6 +407,19 @@ func TestUnitQRCodeAndServiceTemplates(t *testing.T) {
 	tok2, _, created2, err := ensurePersistedToken("", false)
 	if err != nil || created2 || tok2 != tok1 {
 		t.Fatalf("second ensurePersistedToken should reuse existing token")
+	}
+	// Rotating must generate a fresh token even if an override (e.g. BRIDGE_TOKEN env) is passed.
+	tok3, _, created3, err := ensurePersistedToken(tok1, true)
+	if err != nil || !created3 || tok3 == tok1 || len(tok3) != 48 {
+		t.Fatalf("rotate=true should generate a brand-new token, got tok=%q created=%v err=%v", tok3, created3, err)
+	}
+
+	// Verify systemdQuote escapes '%' specifiers and validateServiceSpec rejects newlines.
+	if got := systemdQuote("/opt/100%/bin/runnel-bridge"); got != "/opt/100%%/bin/runnel-bridge" {
+		t.Fatalf("expected %% to be escaped in systemdQuote, got %q", got)
+	}
+	if err := validateServiceSpec(serviceSpec{BinaryPath: "/usr/bin/runnel-bridge", FSRoots: "/tmp\nExecStartPost=/bin/sh"}); err == nil {
+		t.Fatalf("expected validateServiceSpec to reject newline injection")
 	}
 
 	// Verify launchd & systemd template rendering.

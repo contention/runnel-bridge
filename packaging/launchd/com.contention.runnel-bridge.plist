@@ -26,8 +26,8 @@
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/tmp/runnel-bridge.log</string>
+    <string>/Users/YOUR_USER/Library/Logs/runnel-bridge.log</string>
     <key>StandardErrorPath</key>
-    <string>/tmp/runnel-bridge.log</string>
+    <string>/Users/YOUR_USER/Library/Logs/runnel-bridge.log</string>
 </dict>
 </plist>

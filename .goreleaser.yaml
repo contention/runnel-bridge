@@ -4,8 +4,8 @@ project_name: runnel-bridge
 
 before:
   hooks:
-    - go mod tidy
-    - go test ./...
+    - go vet ./...
+    - go test -race ./...
 
 builds:
   - id: runnel-bridge
@@ -53,7 +53,7 @@ nfpms:
       - tmux
       - git
     contents:
-      - src: packaging/systemd/runnel-bridge.service
+      - src: packaging/systemd/runnel-bridge-pkg.service
         dst: /usr/lib/systemd/user/runnel-bridge.service
 
 brews:

@@ -105,9 +105,9 @@ func EncodeQR(data []byte) (*QRCode, error) {
 }
 
 // RenderTerminal renders the QR code using compact Unicode half-block characters
-// with a 2-module quiet zone so iOS Camera and Vision scanners read it reliably.
+// with a standard ISO/IEC 18004 4-module quiet zone so iOS Camera and Vision scanners read it reliably.
 func (q *QRCode) RenderTerminal() string {
-	const quiet = 2
+	const quiet = 4
 	total := q.Size + quiet*2
 	isDark := func(r, c int) bool {
 		rr := r - quiet
@@ -557,6 +557,36 @@ func evaluateMaskPenalty(grid [][]bool, size int) int {
 			v := grid[r][c]
 			if grid[r][c+1] == v && grid[r+1][c] == v && grid[r+1][c+1] == v {
 				penalty += 3
+			}
+		}
+	}
+
+	// Rule 3: Finder-like 1:1:3:1:1 patterns preceded or followed by 4 light modules.
+	matchesFinderLike := func(seq [11]bool) bool {
+		// 10111010000 or 00001011101
+		patA := [11]bool{true, false, true, true, true, false, true, false, false, false, false}
+		patB := [11]bool{false, false, false, false, true, false, true, true, true, false, true}
+		return seq == patA || seq == patB
+	}
+	for r := 0; r < size; r++ {
+		for c := 0; c <= size-11; c++ {
+			var seq [11]bool
+			for k := 0; k < 11; k++ {
+				seq[k] = grid[r][c+k]
+			}
+			if matchesFinderLike(seq) {
+				penalty += 40
+			}
+		}
+	}
+	for c := 0; c < size; c++ {
+		for r := 0; r <= size-11; r++ {
+			var seq [11]bool
+			for k := 0; k < 11; k++ {
+				seq[k] = grid[r+k][c]
+			}
+			if matchesFinderLike(seq) {
+				penalty += 40
 			}
 		}
 	}

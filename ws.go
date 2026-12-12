@@ -72,10 +72,16 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 
 	// Reject cross-origin browser WebSocket upgrades while allowing native clients
 	// (which omit Origin) and same-host browser origins.
-	if origin := r.Header.Get("Origin"); origin != "" && !isSameHostOrigin(origin, r.Host) {
+	if origin := r.Header.Get("Origin"); origin != "" && !isSameHostOrigin(origin, r.Host, r.TLS != nil) {
 		writeJSONError(w, http.StatusForbidden, "forbidden origin")
 		return
 	}
+
+	if !s.tryAcquireWSSlot() {
+		writeJSONError(w, http.StatusServiceUnavailable, "too many active terminal connections")
+		return
+	}
+	defer s.releaseWSSlot()
 
 	cols := parseDim(r.URL.Query().Get("cols"), 80, 20, 500)
 	rows := parseDim(r.URL.Query().Get("rows"), 24, 5, 200)
@@ -107,6 +113,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		sessionID:   sessionID,
 		initialName: sessionName,
 		clientID:    clientID,
+		readOnly:    s.cfg.ReadOnly,
 		conn:        conn,
 		ctx:         ctx,
 		cancel:      cancel,
@@ -120,17 +127,28 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	s.evictClientSession(clientID, as)
 	defer s.unregisterClientSession(clientID, as)
 
+	// Abort early if we were already evicted or cancelled while waiting to attach.
+	if ctx.Err() != nil {
+		return
+	}
+
 	// Hide tmux's redundant status bar and set `window-size latest` while attached,
 	// restoring the session's previous settings when the last client disconnects.
-	s.acquireHiddenStatus(ctx, sessionID)
-	defer s.releaseHiddenStatus(sessionID)
+	if !s.cfg.ReadOnly {
+		s.acquireHiddenStatus(ctx, sessionID)
+		defer s.releaseHiddenStatus(sessionID)
+	}
 
-	cmd, err := s.tmux.AttachCommand(ctx, sessionID)
+	if ctx.Err() != nil {
+		return
+	}
+
+	cmd, err := s.tmux.AttachCommand(ctx, sessionID, s.cfg.ReadOnly)
 	if err != nil {
 		_ = conn.Close(websocket.StatusInternalError, "failed to prepare tmux command")
 		return
 	}
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color", "COLORTERM=truecolor")
+	cmd.Env = cleanSubprocessEnv("TERM=xterm-256color", "COLORTERM=truecolor")
 
 	ptmx, slaveTTY, err := startPTYWithSize(cmd, cols, rows)
 	if err != nil {
@@ -139,14 +157,20 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	as.cmd = cmd
-	as.ptmx = ptmx
-	as.slaveTTY = slaveTTY
+	if !as.setPTY(cmd, ptmx, slaveTTY) {
+		_ = cmd.Wait()
+		return
+	}
 	as.lastActivity.Store(time.Now().UnixNano())
 	defer func() {
 		as.cleanupPTY()
 		_ = cmd.Wait()
 	}()
+
+	// Ensure context cancellation (server shutdown, eviction, keepalive timeout)
+	// immediately closes ptmx so blocked PTY reads/writes always unblock.
+	stopAfter := context.AfterFunc(ctx, as.cleanupPTY)
+	defer stopAfter()
 
 	as.run()
 }
@@ -184,20 +208,23 @@ type attachSession struct {
 	sessionID   string
 	initialName string
 	clientID    string
-	slaveTTY    string
+	readOnly    bool
 	conn        *websocket.Conn
-	cmd         *exec.Cmd
-	ptmx        *os.File
 	ctx         context.Context
 	cancel      context.CancelFunc
 	done        chan struct{}
+
+	ptyMu     sync.Mutex
+	cmd       *exec.Cmd
+	ptmx      *os.File
+	slaveTTY  string
+	ptyClosed bool
 
 	sizeMu sync.Mutex
 	cols   uint16
 	rows   uint16
 
-	writeMu     sync.Mutex
-	cleanupOnce sync.Once
+	writeMu sync.Mutex
 
 	refreshCh    chan struct{}
 	lastActivity atomic.Int64
@@ -207,8 +234,39 @@ type attachSession struct {
 	scrollCh           chan struct{}
 }
 
+// setPTY attaches the initialized PTY/command to the session under ptyMu.
+// If the session was already cleaned up (e.g. evicted concurrently), it closes
+// ptmx and kills cmd immediately and returns false.
+func (a *attachSession) setPTY(cmd *exec.Cmd, ptmx *os.File, slaveTTY string) bool {
+	a.ptyMu.Lock()
+	defer a.ptyMu.Unlock()
+	if a.ptyClosed {
+		if ptmx != nil {
+			_ = ptmx.Close()
+		}
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		return false
+	}
+	a.cmd = cmd
+	a.ptmx = ptmx
+	a.slaveTTY = slaveTTY
+	return true
+}
+
+func (a *attachSession) currentPTY() (*os.File, string) {
+	a.ptyMu.Lock()
+	defer a.ptyMu.Unlock()
+	if a.ptyClosed {
+		return nil, ""
+	}
+	return a.ptmx, a.slaveTTY
+}
+
 func (a *attachSession) forcePTYRedraw(cols, rows uint16) error {
-	if a.ptmx == nil {
+	ptmx, _ := a.currentPTY()
+	if ptmx == nil {
 		return nil
 	}
 	// Briefly nudge width by 1 column before restoring target dimensions so the kernel
@@ -219,20 +277,34 @@ func (a *attachSession) forcePTYRedraw(cols, rows uint16) error {
 	} else {
 		nudgeCols = cols + 1
 	}
-	_ = pty.Setsize(a.ptmx, &pty.Winsize{Cols: nudgeCols, Rows: rows})
-	time.Sleep(20 * time.Millisecond)
-	return pty.Setsize(a.ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+	_ = pty.Setsize(ptmx, &pty.Winsize{Cols: nudgeCols, Rows: rows})
+	timer := time.NewTimer(20 * time.Millisecond)
+	defer timer.Stop()
+	select {
+	case <-a.ctx.Done():
+		return a.ctx.Err()
+	case <-timer.C:
+	}
+	return pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows})
 }
 
 func (a *attachSession) cleanupPTY() {
-	a.cleanupOnce.Do(func() {
-		if a.ptmx != nil {
-			_ = a.ptmx.Close()
-		}
-		if a.cmd != nil && a.cmd.Process != nil {
-			_ = a.cmd.Process.Kill()
-		}
-	})
+	a.ptyMu.Lock()
+	if a.ptyClosed {
+		a.ptyMu.Unlock()
+		return
+	}
+	a.ptyClosed = true
+	ptmx := a.ptmx
+	cmd := a.cmd
+	a.ptyMu.Unlock()
+
+	if ptmx != nil {
+		_ = ptmx.Close()
+	}
+	if cmd != nil && cmd.Process != nil {
+		_ = cmd.Process.Kill()
+	}
 }
 
 func (a *attachSession) markActive() {
@@ -341,9 +413,14 @@ func (a *attachSession) scrollWorker() {
 func (a *attachSession) streamPTY() {
 	defer a.cancel()
 
+	ptmx, _ := a.currentPTY()
+	if ptmx == nil {
+		return
+	}
+
 	buf := make([]byte, 16*1024)
 	for {
-		n, readErr := a.ptmx.Read(buf)
+		n, readErr := ptmx.Read(buf)
 		if n > 0 {
 			a.markActive()
 			if err := a.writeBinary(buf[:n]); err != nil {
@@ -354,25 +431,29 @@ func (a *attachSession) streamPTY() {
 			if !errors.Is(readErr, io.EOF) {
 				// On macOS, closing a PTY often surfaces as EIO; expected on detach.
 			}
-			a.writeMu.Lock()
+			// Cancel context first so concurrent writers exit immediately without
+			// waiting on the close handshake.
+			a.cancel()
 			_ = a.conn.Close(websocket.StatusNormalClosure, "tmux detached")
-			a.writeMu.Unlock()
 			return
 		}
 	}
 }
 
 func (a *attachSession) pollLoop() {
+	var lastRaw string
 	var lastSnapshot string
 	lastSessionName := a.initialName
 	lastSessionDir := "\x00" // sentinel so initial session_dir is always sent on connect
 
 	sendIfChanged := func() {
 		// Single tmux subprocess retrieves session name, @default_dir, and all windows.
-		snap, err := a.server.tmux.GetSessionSnapshot(a.ctx, a.sessionID)
-		if err != nil {
+		// Raw stdout comparison avoids parsing and JSON marshaling on unchanged ticks.
+		snap, raw, changed, err := a.server.tmux.getSessionSnapshotIfChanged(a.ctx, a.sessionID, lastRaw)
+		if err != nil || !changed {
 			return
 		}
+		lastRaw = raw
 
 		if snap.Name != "" && snap.Name != lastSessionName {
 			lastSessionName = snap.Name
@@ -475,8 +556,16 @@ func (a *attachSession) readLoop() {
 		switch msgType {
 		case websocket.MessageBinary:
 			if len(data) > 0 {
+				if a.readOnly {
+					continue
+				}
 				a.markActive()
-				if _, err := a.ptmx.Write(data); err != nil {
+				ptmx, _ := a.currentPTY()
+				if ptmx == nil {
+					a.cancel()
+					return
+				}
+				if _, err := ptmx.Write(data); err != nil {
 					a.cancel()
 					return
 				}
@@ -495,13 +584,20 @@ func (a *attachSession) readLoop() {
 }
 
 func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
+	// Bound per-control tmux calls so a slow tmux command never starves keepalive pings.
+	ctrlCtx, ctrlCancel := context.WithTimeout(a.ctx, 4*time.Second)
+	defer ctrlCancel()
+
 	switch ctrl.Type {
 	case "scroll":
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
 		a.enqueueScroll(ctrl.Lines)
 		return nil
 
 	case "get_scrollback":
-		snap, err := a.server.tmux.CaptureScrollback(a.ctx, a.sessionID, ctrl.Lines)
+		snap, err := a.server.tmux.CaptureScrollback(ctrlCtx, a.sessionID, ctrl.Lines)
 		if err != nil {
 			return err
 		}
@@ -521,7 +617,11 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		a.cols = ctrl.Cols
 		a.rows = ctrl.Rows
 		a.sizeMu.Unlock()
-		return pty.Setsize(a.ptmx, &pty.Winsize{
+		ptmx, _ := a.currentPTY()
+		if ptmx == nil {
+			return nil
+		}
+		return pty.Setsize(ptmx, &pty.Winsize{
 			Cols: ctrl.Cols,
 			Rows: ctrl.Rows,
 		})
@@ -540,69 +640,103 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		}
 		a.sizeMu.Unlock()
 
-		if ctrl.DetachOthers {
-			_, _ = a.server.tmux.DetachOtherSessionClients(a.ctx, a.sessionID, a.slaveTTY)
+		if !a.readOnly {
+			_, slaveTTY := a.currentPTY()
+			if ctrl.DetachOthers {
+				_, _ = a.server.tmux.DetachOtherSessionClients(ctrlCtx, a.sessionID, slaveTTY)
+			}
+			_ = a.server.tmux.SetSessionWindowSize(ctrlCtx, a.sessionID, "latest", false)
+			_ = a.server.tmux.ClearWindowLocalSizeOverride(ctrlCtx, a.sessionID)
 		}
-		_ = a.server.tmux.SetSessionWindowSize(a.ctx, a.sessionID, "latest", false)
-		_ = a.server.tmux.ClearWindowLocalSizeOverride(a.ctx, a.sessionID)
 		return a.forcePTYRedraw(cols, rows)
 
 	case "select_window":
-		if err := a.server.tmux.SelectWindow(a.ctx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
+		if err := a.server.tmux.SelectWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
 		}
-		_ = a.server.tmux.ClearWindowLocalSizeOverride(a.ctx, a.sessionID)
+		if !a.readOnly {
+			_ = a.server.tmux.ClearWindowLocalSizeOverride(ctrlCtx, a.sessionID)
+		}
 		a.sizeMu.Lock()
 		cols, rows := a.cols, a.rows
 		a.sizeMu.Unlock()
-		_ = pty.Setsize(a.ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+		if ptmx, _ := a.currentPTY(); ptmx != nil {
+			_ = pty.Setsize(ptmx, &pty.Winsize{Cols: cols, Rows: rows})
+		}
 		a.triggerRefresh()
 		return nil
 
 	case "new_window":
-		if err := a.server.tmux.NewWindow(a.ctx, a.sessionID, ctrl.Name); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.NewWindow(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "close_window":
-		if err := a.server.tmux.CloseWindow(a.ctx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.CloseWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "rename_window":
-		if err := a.server.tmux.RenameWindow(a.ctx, a.sessionID, ctrl.ID, ctrl.Index, ctrl.Name); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.RenameWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index, ctrl.Name); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "reorder_windows":
-		if err := a.server.tmux.ReorderWindows(a.ctx, a.sessionID, ctrl.Order); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.ReorderWindows(ctrlCtx, a.sessionID, ctrl.Order); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "close_pane":
-		if err := a.server.tmux.CloseActivePane(a.ctx, a.sessionID, ctrl.ID); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.CloseActivePane(ctrlCtx, a.sessionID, ctrl.ID); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "rename_session":
-		if err := a.server.tmux.RenameSession(a.ctx, a.sessionID, ctrl.Name); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if err := a.server.tmux.RenameSession(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
 			return err
 		}
 		a.triggerRefresh()
 		return nil
 
 	case "set_session_dir":
-		if err := a.server.tmux.SetSessionDir(a.ctx, a.sessionID, ctrl.Dir); err != nil {
+		if a.readOnly {
+			return errors.New("bridge is running in read-only mode")
+		}
+		if trimmed := strings.TrimSpace(ctrl.Dir); trimmed != "" {
+			clean := resolvePath(trimmed, a.server.homeDir)
+			if err := a.server.checkAllowedPath(clean); err != nil {
+				return err
+			}
+		}
+		if err := a.server.tmux.SetSessionDir(ctrlCtx, a.sessionID, ctrl.Dir); err != nil {
 			return err
 		}
 		a.triggerRefresh()
@@ -616,9 +750,18 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 	}
 }
 
-func isSameHostOrigin(origin, reqHost string) bool {
+func isSameHostOrigin(origin, reqHost string, requireTLS bool) bool {
 	u, err := url.Parse(origin)
 	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+	case "http":
+		if requireTLS {
+			return false
+		}
+	default:
 		return false
 	}
 	return strings.EqualFold(u.Host, reqHost)
