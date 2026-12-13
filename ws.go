@@ -27,8 +27,9 @@ type clientControlMessage struct {
 	Cols         uint16 `json:"cols,omitempty"`
 	Rows         uint16 `json:"rows,omitempty"`
 	Lines        int    `json:"lines,omitempty"`
-	ID           string `json:"id,omitempty"`
-	Index        *int   `json:"index,omitempty"`
+	ID           string   `json:"id,omitempty"`
+	PaneID       string   `json:"pane_id,omitempty"`
+	Index        *int     `json:"index,omitempty"`
 	Name         string   `json:"name,omitempty"`
 	Dir          string   `json:"dir,omitempty"`
 	DetachOthers bool     `json:"detach_others,omitempty"`
@@ -69,6 +70,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		writeTmuxError(w, err)
 		return
 	}
+	s.ensureTmuxBellHookAsync()
 
 	// Reject cross-origin browser WebSocket upgrades while allowing native clients
 	// (which omit Origin) and same-host browser origins.
@@ -653,6 +655,10 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 	case "select_window":
 		if err := a.server.tmux.SelectWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
+		}
+		if paneID := strings.TrimSpace(ctrl.PaneID); paneID != "" {
+			// Best-effort pane focus: if the pane already exited, keep the window switch successful.
+			_ = a.server.tmux.SelectPane(ctrlCtx, a.sessionID, paneID)
 		}
 		if !a.readOnly {
 			_ = a.server.tmux.ClearWindowLocalSizeOverride(ctrlCtx, a.sessionID)

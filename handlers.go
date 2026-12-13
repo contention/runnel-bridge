@@ -82,7 +82,7 @@ type Server struct {
 	tmuxCheckedAt time.Time
 
 	bellHookMu        sync.Mutex
-	bellHookInstalled atomic.Bool
+	bellHookCheckedAt atomic.Int64
 }
 
 func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {

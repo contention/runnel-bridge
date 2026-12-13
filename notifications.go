@@ -63,6 +63,7 @@ type ackNotificationsRequest struct {
 	ID       string `json:"id,omitempty"`
 	Session  string `json:"session,omitempty"`
 	WindowID string `json:"window_id,omitempty"`
+	PaneID   string `json:"pane_id,omitempty"`
 	All      bool   `json:"all,omitempty"`
 }
 
@@ -204,27 +205,29 @@ func newNotificationID(now time.Time) string {
 
 // NotificationStore holds in-memory notifications and fans out real-time events to WS /events clients.
 type NotificationStore struct {
-	mu          sync.Mutex
-	items       []Notification
-	lastHookAt  map[string]time.Time
-	lastBellAt  map[string]time.Time
-	subscribers map[uint64]chan []byte
-	nextSubID   uint64
-	now         func() time.Time
+	mu             sync.Mutex
+	items          []Notification
+	lastHookAt     map[string]time.Time
+	lastPermHookAt map[string]time.Time
+	lastBellAt     map[string]time.Time
+	subscribers    map[uint64]chan []byte
+	nextSubID      uint64
+	now            func() time.Time
 }
 
 func NewNotificationStore() *NotificationStore {
 	return &NotificationStore{
-		items:       make([]Notification, 0, 32),
-		lastHookAt:  make(map[string]time.Time),
-		lastBellAt:  make(map[string]time.Time),
-		subscribers: make(map[uint64]chan []byte),
-		now:         time.Now,
+		items:          make([]Notification, 0, 32),
+		lastHookAt:     make(map[string]time.Time),
+		lastPermHookAt: make(map[string]time.Time),
+		lastBellAt:     make(map[string]time.Time),
+		subscribers:    make(map[uint64]chan []byte),
+		now:            time.Now,
 	}
 }
 
-func windowThrottleKey(session, windowID string) string {
-	return session + "\x00" + windowID
+func paneThrottleKey(session, windowID, paneID string) string {
+	return session + "\x00" + windowID + "\x00" + paneID
 }
 
 // Create validates, filters, deduplicates, stores, and broadcasts a notification.
@@ -249,7 +252,7 @@ func (st *NotificationStore) Create(req createNotificationRequest) (Notification
 	}
 
 	now := st.now()
-	key := windowThrottleKey(session, windowID)
+	key := paneThrottleKey(session, windowID, paneID)
 
 	st.mu.Lock()
 	st.pruneLocked(now)
@@ -269,6 +272,13 @@ func (st *NotificationStore) Create(req createNotificationRequest) (Notification
 		}
 		st.lastBellAt[key] = now
 	} else if source == "hook" {
+		if kind == "permission" && !req.Force {
+			if lastPerm, ok := st.lastPermHookAt[key]; ok && now.Sub(lastPerm) < hookBellSuppressionWindow {
+				st.mu.Unlock()
+				return Notification{}, false
+			}
+			st.lastPermHookAt[key] = now
+		}
 		st.lastHookAt[key] = now
 	}
 
@@ -357,6 +367,7 @@ func (st *NotificationStore) Ack(req ackNotificationsRequest) []string {
 	id := strings.TrimSpace(req.ID)
 	session := strings.TrimSpace(req.Session)
 	windowID := strings.TrimSpace(req.WindowID)
+	paneID := strings.TrimSpace(req.PaneID)
 
 	st.mu.Lock()
 	defer st.mu.Unlock()
@@ -375,7 +386,9 @@ func (st *NotificationStore) Ack(req ackNotificationsRequest) []string {
 			matched = item.ID == id
 		case session != "":
 			if item.Session == session {
-				if windowID == "" || item.WindowID == "" || item.WindowID == windowID {
+				windowMatches := windowID == "" || item.WindowID == "" || item.WindowID == windowID
+				paneMatches := paneID == "" || item.PaneID == "" || item.PaneID == paneID
+				if windowMatches && paneMatches {
 					matched = true
 				}
 			}
@@ -503,6 +516,11 @@ func (st *NotificationStore) pruneLocked(now time.Time) {
 			delete(st.lastHookAt, k)
 		}
 	}
+	for k, t := range st.lastPermHookAt {
+		if now.Sub(t) > time.Minute {
+			delete(st.lastPermHookAt, k)
+		}
+	}
 	for k, t := range st.lastBellAt {
 		if now.Sub(t) > time.Minute {
 			delete(st.lastBellAt, k)
@@ -584,6 +602,8 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
+	s.ensureTmuxBellHookAsync()
+
 	// Subscribe BEFORE snapshotting so no notifications are missed between snapshot and stream.
 	subCh, unsubscribe := s.notifications.Subscribe()
 	defer unsubscribe()
@@ -625,10 +645,22 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
+	// Server-side WebSocket keepalive pings (matching /attach) keep idle streams alive
+	// through proxies/NATs and detect dead clients quickly.
+	keepaliveTicker := time.NewTicker(12 * time.Second)
+	defer keepaliveTicker.Stop()
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-keepaliveTicker.C:
+			pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)
+			err := conn.Ping(pingCtx)
+			pingCancel()
+			if err != nil {
+				return
+			}
 		case <-pongCh:
 			writeCtx, writeCancel := context.WithTimeout(ctx, 5*time.Second)
 			err := conn.Write(writeCtx, websocket.MessageText, []byte(`{"type":"pong"}`))
@@ -653,19 +685,53 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 // MARK: - CLI Subcommand: `runneld notify`
 
 type claudeHookInput struct {
-	HookEventName string `json:"hook_event_name"`
-	Message       string `json:"message"`
-	Title         string `json:"title"`
-	ToolName      string `json:"tool_name"`
-	Notification  string `json:"notification_type"`
+	HookEventName        string         `json:"hook_event_name"`
+	Message              string         `json:"message"`
+	Title                string         `json:"title"`
+	ToolName             string         `json:"tool_name"`
+	ToolInput            map[string]any `json:"tool_input"`
+	Notification         string         `json:"notification_type"`
+	LastAssistantMessage string         `json:"last_assistant_message"`
+}
+
+type codexHookInput struct {
+	HookEventName        string         `json:"hook_event_name"`
+	Type                 string         `json:"type"`
+	Message              string         `json:"message"`
+	Title                string         `json:"title"`
+	ToolName             string         `json:"tool_name"`
+	ToolInput            map[string]any `json:"tool_input"`
+	Notification         string         `json:"notification_type"`
+	LastAssistantMessage string         `json:"last_assistant_message"`
+	LegacyLastMessage    string         `json:"last-assistant-message"`
+}
+
+type geminiHookInput struct {
+	HookEventName  string         `json:"hook_event_name"`
+	Event          string         `json:"event"`
+	Notification   string         `json:"notification_type"`
+	Message        string         `json:"message"`
+	Title          string         `json:"title"`
+	Status         string         `json:"status"`
+	Error          string         `json:"error"`
+	LastOutput     string         `json:"last_output"`
+	PromptResponse string         `json:"prompt_response"`
+	ToolName       string         `json:"tool_name"`
+	ToolInput      map[string]any `json:"tool_input"`
+}
+
+type agyToolCall struct {
+	Name string         `json:"name"`
+	Args map[string]any `json:"args"`
 }
 
 type agyHookInput struct {
-	HookEventName     string `json:"hookEventName"`
-	TerminationReason string `json:"terminationReason"`
-	Error             string `json:"error"`
-	FullyIdle         *bool  `json:"fullyIdle"`
-	LastUserInput     string `json:"lastUserInput"`
+	HookEventName     string       `json:"hookEventName"`
+	TerminationReason string       `json:"terminationReason"`
+	Error             string       `json:"error"`
+	FullyIdle         *bool        `json:"fullyIdle"`
+	LastUserInput     string       `json:"lastUserInput"`
+	ToolCall          *agyToolCall `json:"toolCall"`
 }
 
 func runNotifyCommand(args []string) int {
@@ -686,13 +752,15 @@ func runNotifyCommand(args []string) int {
 	fromBell := fs.Bool("from-bell", false, "Mark event as coming from tmux alert-bell hook")
 	fromClaudeHook := fs.Bool("from-claude-hook", false, "Parse Claude Code hook JSON from stdin")
 	fromAgyHook := fs.Bool("from-agy-hook", false, "Parse Antigravity (agy) hook JSON from stdin")
+	fromCodexHook := fs.Bool("from-codex-hook", false, "Parse OpenAI Codex CLI hook JSON from stdin or trailing arg")
+	fromGeminiHook := fs.Bool("from-gemini-hook", false, "Parse Gemini CLI hook JSON from stdin")
 	force := fs.Bool("force", false, "Bypass bell denylist and cooldown throttling")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
 
-	if *fromAgyHook {
-		// Antigravity parses hook stdout strictly as protojson; always emit an empty valid JSON object.
+	if *fromAgyHook || *fromCodexHook || *fromGeminiHook {
+		// Antigravity, Codex, and Gemini CLI expect valid JSON on hook stdout; always emit {}.
 		defer fmt.Println("{}")
 	}
 
@@ -722,7 +790,9 @@ func runNotifyCommand(args []string) int {
 		if req.Agent == "" {
 			req.Agent = "claude"
 		}
-		applyClaudeHookStdin(&req)
+		if skip := applyClaudeHookStdin(&req); skip {
+			return 0
+		}
 	}
 
 	if *fromAgyHook {
@@ -731,6 +801,26 @@ func runNotifyCommand(args []string) int {
 			req.Agent = "agy"
 		}
 		if skip := applyAgyHookStdin(&req); skip {
+			return 0
+		}
+	}
+
+	if *fromCodexHook {
+		req.Source = "hook"
+		if req.Agent == "" {
+			req.Agent = "codex"
+		}
+		if skip := applyCodexHookInput(&req, fs.Args()); skip {
+			return 0
+		}
+	}
+
+	if *fromGeminiHook {
+		req.Source = "hook"
+		if req.Agent == "" {
+			req.Agent = "gemini"
+		}
+		if skip := applyGeminiHookStdin(&req); skip {
 			return 0
 		}
 	}
@@ -772,7 +862,7 @@ func runNotifyCommand(args []string) int {
 	if req.Session == "" {
 		// Native agent hooks also run when an agent is started outside tmux (e.g. IDE / plain terminal);
 		// silently no-op instead of failing the agent's hook loop.
-		if *fromClaudeHook || *fromAgyHook {
+		if *fromClaudeHook || *fromAgyHook || *fromCodexHook || *fromGeminiHook {
 			return 0
 		}
 		fmt.Fprintln(os.Stderr, "error: --session is required when not running inside tmux")
@@ -780,7 +870,7 @@ func runNotifyCommand(args []string) int {
 	}
 
 	// For tmux bell alerts without an explicit kind/title, inspect the bottom lines of the pane
-	// so agents get automatic permission / error / done classification with zero per-agent config.
+	// so agents get automatic permission / attention / error / done classification with zero per-agent config.
 	if *fromBell && req.Kind == "bell" && req.Title == "" && (req.Force || !isDeniedBellCommand(req.Command)) {
 		target := req.PaneID
 		if target == "" {
@@ -789,7 +879,10 @@ func runNotifyCommand(args []string) int {
 		if target != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
 			if paneText, err := tmux.CapturePaneTail(ctx, target, 25); err == nil {
-				classifiedKind, classifiedTitle, classifiedBody := classifyBellPaneOutput(paneText, req.Command, req.Agent)
+				if req.Agent == "" {
+					req.Agent = inferAgentFromContext(req.Command, req.WindowName, paneText)
+				}
+				classifiedKind, classifiedTitle, classifiedBody := classifyBellPaneOutputWithContext(paneText, req.Command, req.Agent, req.WindowName)
 				req.Kind = classifiedKind
 				if classifiedTitle != "" {
 					req.Title = classifiedTitle
@@ -839,44 +932,267 @@ func runNotifyCommand(args []string) int {
 	return 1
 }
 
-func applyClaudeHookStdin(req *createNotificationRequest) {
+func applyClaudeHookStdin(req *createNotificationRequest) (skip bool) {
 	if isTerminalFile(os.Stdin) {
-		return
+		return false
 	}
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
 	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
-		return
+		return false
 	}
+	return applyClaudeHookPayload(raw, req)
+}
+
+func applyClaudeHookPayload(raw []byte, req *createNotificationRequest) (skip bool) {
 	var hook claudeHookInput
 	if err := json.Unmarshal(raw, &hook); err != nil {
-		return
+		return false
 	}
-	if req.Kind == "" {
-		switch strings.ToLower(strings.TrimSpace(hook.HookEventName)) {
-		case "permissionrequest":
+
+	eventName := strings.ToLower(strings.TrimSpace(hook.HookEventName))
+	switch eventName {
+	case "pretooluse":
+		if !strings.EqualFold(strings.TrimSpace(hook.ToolName), "AskUserQuestion") {
+			return true
+		}
+		if req.Kind == "" {
+			req.Kind = "attention"
+		}
+		if req.Title == "" {
+			if t := strings.TrimSpace(hook.Title); t != "" {
+				req.Title = t
+			} else {
+				req.Title = "Claude: Needs your input"
+			}
+		}
+		if req.Body == "" {
+			if q := extractAgyFirstQuestion(hook.ToolInput); q != "" {
+				req.Body = q
+			} else if msg := strings.TrimSpace(hook.Message); msg != "" {
+				req.Body = msg
+			}
+		}
+		return false
+
+	case "permissionrequest":
+		if req.Kind == "" {
 			req.Kind = "permission"
-		case "stop", "subagentstop":
+		}
+
+	case "stop", "subagentstop":
+		if req.Kind == "" {
 			req.Kind = "done"
-		case "notification":
-			if strings.Contains(strings.ToLower(hook.Notification), "permission") {
+		}
+
+	case "notification":
+		notifType := strings.ToLower(strings.TrimSpace(hook.Notification))
+		if notifType == "auth_success" {
+			return true
+		}
+		if req.Kind == "" {
+			if strings.Contains(notifType, "permission") {
 				req.Kind = "permission"
 			} else {
 				req.Kind = "attention"
 			}
-		default:
+		}
+
+	default:
+		if req.Kind == "" {
 			req.Kind = "attention"
 		}
 	}
+
 	if req.Title == "" && strings.TrimSpace(hook.Title) != "" {
 		req.Title = strings.TrimSpace(hook.Title)
 	}
 	if req.Body == "" {
 		if msg := strings.TrimSpace(hook.Message); msg != "" {
 			req.Body = msg
-		} else if tool := strings.TrimSpace(hook.ToolName); tool != "" {
-			req.Body = "Tool: " + tool
+		} else if summary := summarizeToolInput(hook.ToolName, hook.ToolInput); summary != "" {
+			req.Body = summary
+		} else if last := strings.TrimSpace(hook.LastAssistantMessage); last != "" {
+			req.Body = last
 		}
 	}
+	return false
+}
+
+func summarizeToolInput(toolName string, input map[string]any) string {
+	if input != nil {
+		for _, key := range []string{"command", "CommandLine", "cmd", "file_path", "path", "url", "description"} {
+			if v, ok := input[key].(string); ok {
+				if trimmed := strings.TrimSpace(v); trimmed != "" {
+					return trimmed
+				}
+			}
+		}
+		if q := extractAgyFirstQuestion(input); q != "" {
+			return q
+		}
+	}
+	if tool := strings.TrimSpace(toolName); tool != "" {
+		return "Tool: " + tool
+	}
+	return ""
+}
+
+func applyCodexHookInput(req *createNotificationRequest, trailingArgs []string) (skip bool) {
+	// Legacy Codex CLI `notify = [...]` passes the JSON payload as the final CLI argument.
+	if len(trailingArgs) > 0 {
+		candidate := bytes.TrimSpace([]byte(trailingArgs[len(trailingArgs)-1]))
+		if len(candidate) > 0 && candidate[0] == '{' {
+			return applyCodexHookPayload(candidate, req)
+		}
+	}
+	if isTerminalFile(os.Stdin) {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	return applyCodexHookPayload(raw, req)
+}
+
+func applyCodexHookPayload(raw []byte, req *createNotificationRequest) (skip bool) {
+	var hook codexHookInput
+	if err := json.Unmarshal(raw, &hook); err != nil {
+		return false
+	}
+
+	eventName := strings.ToLower(strings.TrimSpace(hook.HookEventName))
+	if eventName == "" {
+		eventName = strings.ToLower(strings.TrimSpace(hook.Type))
+	}
+
+	switch eventName {
+	case "permissionrequest", "approval-requested":
+		if req.Kind == "" {
+			req.Kind = "permission"
+		}
+	case "stop", "agent-turn-complete":
+		if req.Kind == "" {
+			req.Kind = "done"
+		}
+	case "notification":
+		notifType := strings.ToLower(strings.TrimSpace(hook.Notification))
+		if req.Kind == "" {
+			if strings.Contains(notifType, "permission") || strings.Contains(notifType, "approval") {
+				req.Kind = "permission"
+			} else {
+				req.Kind = "attention"
+			}
+		}
+	case "pretooluse":
+		toolLower := strings.ToLower(strings.TrimSpace(hook.ToolName))
+		if toolLower != "ask_question" && toolLower != "askuserquestion" && toolLower != "request_user_input" {
+			return true
+		}
+		if req.Kind == "" {
+			req.Kind = "attention"
+		}
+		if req.Title == "" {
+			req.Title = "Codex: Needs your input"
+		}
+	default:
+		if req.Kind == "" {
+			req.Kind = "done"
+		}
+	}
+
+	if req.Title == "" && strings.TrimSpace(hook.Title) != "" {
+		req.Title = strings.TrimSpace(hook.Title)
+	}
+	if req.Body == "" {
+		if msg := strings.TrimSpace(hook.Message); msg != "" {
+			req.Body = msg
+		} else if summary := summarizeToolInput(hook.ToolName, hook.ToolInput); summary != "" {
+			req.Body = summary
+		} else if last := strings.TrimSpace(hook.LastAssistantMessage); last != "" {
+			req.Body = last
+		} else if legacy := strings.TrimSpace(hook.LegacyLastMessage); legacy != "" {
+			req.Body = legacy
+		}
+	}
+	return false
+}
+
+func applyGeminiHookStdin(req *createNotificationRequest) (skip bool) {
+	if isTerminalFile(os.Stdin) {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	return applyGeminiHookPayload(raw, req)
+}
+
+func applyGeminiHookPayload(raw []byte, req *createNotificationRequest) (skip bool) {
+	var hook geminiHookInput
+	if err := json.Unmarshal(raw, &hook); err != nil {
+		return false
+	}
+
+	eventName := strings.ToLower(strings.TrimSpace(hook.HookEventName))
+	if eventName == "" {
+		eventName = strings.ToLower(strings.TrimSpace(hook.Event))
+	}
+
+	switch eventName {
+	case "notification":
+		notifType := strings.ToLower(strings.TrimSpace(hook.Notification))
+		if req.Kind == "" {
+			if strings.Contains(notifType, "permission") || strings.Contains(notifType, "approval") || strings.Contains(notifType, "tool") {
+				req.Kind = "permission"
+			} else {
+				req.Kind = "attention"
+			}
+		}
+	case "afteragent", "stop":
+		status := strings.ToLower(strings.TrimSpace(hook.Status))
+		if req.Kind == "" {
+			if status == "error" || status == "failed" || strings.TrimSpace(hook.Error) != "" {
+				req.Kind = "error"
+			} else {
+				req.Kind = "done"
+			}
+		}
+	case "beforetool":
+		toolLower := strings.ToLower(strings.TrimSpace(hook.ToolName))
+		if toolLower != "ask_user" && toolLower != "ask_question" {
+			return true
+		}
+		if req.Kind == "" {
+			req.Kind = "attention"
+		}
+		if req.Title == "" {
+			req.Title = "Gemini: Needs your input"
+		}
+	default:
+		if req.Kind == "" {
+			req.Kind = "attention"
+		}
+	}
+
+	if req.Title == "" && strings.TrimSpace(hook.Title) != "" {
+		req.Title = strings.TrimSpace(hook.Title)
+	}
+	if req.Body == "" {
+		if errMsg := strings.TrimSpace(hook.Error); errMsg != "" {
+			req.Body = errMsg
+		} else if msg := strings.TrimSpace(hook.Message); msg != "" {
+			req.Body = msg
+		} else if summary := summarizeToolInput(hook.ToolName, hook.ToolInput); summary != "" {
+			req.Body = summary
+		} else if out := strings.TrimSpace(hook.LastOutput); out != "" {
+			req.Body = out
+		} else if resp := strings.TrimSpace(hook.PromptResponse); resp != "" {
+			req.Body = resp
+		}
+	}
+	return false
 }
 
 func applyAgyHookStdin(req *createNotificationRequest) (skip bool) {
@@ -895,6 +1211,54 @@ func applyAgyHookPayload(raw []byte, req *createNotificationRequest) (skip bool)
 	if err := json.Unmarshal(raw, &hook); err != nil {
 		return false
 	}
+
+	if strings.EqualFold(strings.TrimSpace(hook.HookEventName), "PreToolUse") {
+		if hook.ToolCall == nil {
+			return true
+		}
+		toolName := strings.ToLower(strings.TrimSpace(hook.ToolCall.Name))
+		switch toolName {
+		case "ask_question":
+			if req.Kind == "" {
+				req.Kind = "attention"
+			}
+			if req.Title == "" {
+				req.Title = "Antigravity: Needs your input"
+			}
+			if req.Body == "" {
+				if q := extractAgyFirstQuestion(hook.ToolCall.Args); q != "" {
+					req.Body = q
+				} else if prompt := strings.TrimSpace(hook.LastUserInput); prompt != "" {
+					req.Body = prompt
+				}
+			}
+			return false
+
+		case "run_command":
+			bypass, _ := hook.ToolCall.Args["BypassSandbox"].(bool)
+			if !bypass {
+				return true
+			}
+			if req.Kind == "" {
+				req.Kind = "permission"
+			}
+			if req.Title == "" {
+				req.Title = "Antigravity: Approval requested"
+			}
+			if req.Body == "" {
+				if cmdLine, _ := hook.ToolCall.Args["CommandLine"].(string); strings.TrimSpace(cmdLine) != "" {
+					req.Body = strings.TrimSpace(cmdLine)
+				} else if summary, _ := hook.ToolCall.Args["toolSummary"].(string); strings.TrimSpace(summary) != "" {
+					req.Body = strings.TrimSpace(summary)
+				}
+			}
+			return false
+
+		default:
+			return true
+		}
+	}
+
 	reason := strings.ToUpper(strings.TrimSpace(hook.TerminationReason))
 	if reason == "USER_CANCELED" {
 		return true
@@ -915,6 +1279,26 @@ func applyAgyHookPayload(raw []byte, req *createNotificationRequest) (skip bool)
 		}
 	}
 	return false
+}
+
+func extractAgyFirstQuestion(args map[string]any) string {
+	if args == nil {
+		return ""
+	}
+	questions, ok := args["questions"].([]any)
+	if !ok {
+		return ""
+	}
+	for _, rawQ := range questions {
+		qObj, ok := rawQ.(map[string]any)
+		if !ok {
+			continue
+		}
+		if text, _ := qObj["question"].(string); strings.TrimSpace(text) != "" {
+			return strings.TrimSpace(text)
+		}
+	}
+	return ""
 }
 
 func resolveNotifyToken(flagToken, flagTokenFile string) string {

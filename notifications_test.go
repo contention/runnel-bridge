@@ -69,23 +69,50 @@ func TestNotificationStoreFilteringDedupeAndAutoAck(t *testing.T) {
 		t.Fatalf("expected permission hook notification, got ok=%v %+v", ok, perm)
 	}
 
+	// Duplicate permission hook on same pane within 3s (e.g. Claude PermissionRequest + Notification) is deduped.
+	now = now.Add(500 * time.Millisecond)
+	if _, ok := store.Create(createNotificationRequest{
+		Session:  "dev",
+		WindowID: "@2",
+		PaneID:   "%5",
+		Kind:     "permission",
+		Agent:    "claude",
+		Title:    "Permission requested",
+		Source:   "hook",
+	}); ok {
+		t.Fatalf("expected duplicate permission hook on same pane within 3s to be deduped")
+	}
+
 	now = now.Add(1 * time.Second)
 	if _, ok := store.Create(createNotificationRequest{
 		Session:  "dev",
 		WindowID: "@2",
+		PaneID:   "%5",
 		Source:   "bell",
 		Command:  "claude",
 	}); ok {
-		t.Fatalf("expected bell within 3s of hook to be suppressed")
+		t.Fatalf("expected bell within 3s of hook on same pane to be suppressed")
 	}
 
-	// Highest attention kind for session is permission (count = 2).
+	// Bell on a DIFFERENT pane (%6) in the same window (@2) is NOT suppressed by %5's hook.
+	siblingBell, ok := store.Create(createNotificationRequest{
+		Session:  "dev",
+		WindowID: "@2",
+		PaneID:   "%6",
+		Source:   "bell",
+		Command:  "agy",
+	})
+	if !ok {
+		t.Fatalf("expected bell on sibling pane %%6 to be accepted")
+	}
+
+	// Highest attention kind for session is permission (count = 3).
 	count, highest := store.SessionSummary("dev")
-	if count != 2 || highest != "permission" {
-		t.Fatalf("expected (2, permission), got (%d, %q)", count, highest)
+	if count != 3 || highest != "permission" {
+		t.Fatalf("expected (3, permission), got (%d, %q)", count, highest)
 	}
 
-	// 5. Done hook on same pane auto-clears prior unread permission alert.
+	// 5. Done hook on same pane auto-clears prior unread permission alert on %5 while keeping %6.
 	now = now.Add(2 * time.Second)
 	done, ok := store.Create(createNotificationRequest{
 		Session:  "dev",
@@ -100,8 +127,8 @@ func TestNotificationStoreFilteringDedupeAndAutoAck(t *testing.T) {
 	}
 
 	unread := store.List(true)
-	if len(unread) != 2 {
-		t.Fatalf("expected 2 unread notifications (bell + done, perm auto-cleared), got %d: %+v", len(unread), unread)
+	if len(unread) != 3 {
+		t.Fatalf("expected 3 unread notifications (bell + siblingBell + done, perm auto-cleared), got %d: %+v", len(unread), unread)
 	}
 	for _, n := range unread {
 		if n.ID == perm.ID {
@@ -109,10 +136,19 @@ func TestNotificationStoreFilteringDedupeAndAutoAck(t *testing.T) {
 		}
 	}
 
-	// 6. Ack by session + window clears only that window.
-	acked := store.Ack(ackNotificationsRequest{Session: "dev", WindowID: "@2"})
+	// 6. Ack by session + window + pane clears ONLY %5 while preserving sibling pane %6 in @2.
+	acked := store.Ack(ackNotificationsRequest{Session: "dev", WindowID: "@2", PaneID: "%5"})
 	if len(acked) != 1 || acked[0] != done.ID {
-		t.Fatalf("expected only done notification acked, got %v", acked)
+		t.Fatalf("expected only done notification on %%5 acked, got %v", acked)
+	}
+	if store.UnreadCount() != 2 {
+		t.Fatalf("expected 2 unread remaining (@1 bell + @2 %%6 siblingBell), got %d", store.UnreadCount())
+	}
+
+	// Ack by session + window without pane clears remaining notification in @2 (%6).
+	acked2 := store.Ack(ackNotificationsRequest{Session: "dev", WindowID: "@2"})
+	if len(acked2) != 1 || acked2[0] != siblingBell.ID {
+		t.Fatalf("expected siblingBell on %%6 acked, got %v", acked2)
 	}
 	if store.UnreadCount() != 1 {
 		t.Fatalf("expected 1 unread remaining, got %d", store.UnreadCount())

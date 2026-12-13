@@ -72,6 +72,97 @@ func TestClassifyBellPaneOutput(t *testing.T) {
 			t.Fatalf("expected generic bell fallback, got (%q, %q, %q)", kind, title, body)
 		}
 	})
+
+	t.Run("node-wrapped agent inferred from window name and classified as done", func(t *testing.T) {
+		pane := "All 12 tests passed.\n\n❯ \n"
+		kind, title, _ := classifyBellPaneOutputWithContext(pane, "node", "", "codex")
+		if kind != "done" {
+			t.Fatalf("expected done, got %q", kind)
+		}
+		if title != "Codex: Task completed" {
+			t.Fatalf("unexpected title: %q", title)
+		}
+	})
+
+	t.Run("interactive choice prompt classified as attention", func(t *testing.T) {
+		pane := "Which environment should I target?\n  1. Staging\n  2. Production\nEnter to select · ↑/↓ to navigate\n"
+		kind, title, body := classifyBellPaneOutputWithContext(pane, "2.1.7", "", "claude")
+		if kind != "attention" {
+			t.Fatalf("expected attention, got %q", kind)
+		}
+		if title != "Claude: Needs attention" {
+			t.Fatalf("unexpected title: %q", title)
+		}
+		if !strings.Contains(body, "Which environment should I target?") {
+			t.Fatalf("expected question in body, got %q", body)
+		}
+	})
+}
+
+func TestApplyClaudeCodexAndGeminiHookPayloads(t *testing.T) {
+	// Claude PreToolUse AskUserQuestion -> attention with question text.
+	claudeAsk := createNotificationRequest{Agent: "claude", Source: "hook"}
+	if applyClaudeHookPayload([]byte(`{"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_input":{"questions":[{"question":"Use Postgres or SQLite?"}]}}`), &claudeAsk) {
+		t.Fatalf("expected AskUserQuestion not to be skipped")
+	}
+	if claudeAsk.Kind != "attention" || claudeAsk.Title != "Claude: Needs your input" || claudeAsk.Body != "Use Postgres or SQLite?" {
+		t.Fatalf("unexpected Claude AskUserQuestion payload: %+v", claudeAsk)
+	}
+
+	// Claude PreToolUse unrelated tool -> skipped.
+	claudeOther := createNotificationRequest{Agent: "claude", Source: "hook"}
+	if !applyClaudeHookPayload([]byte(`{"hook_event_name":"PreToolUse","tool_name":"Read","tool_input":{"file_path":"/tmp/x"}}`), &claudeOther) {
+		t.Fatalf("expected non-question PreToolUse to be skipped")
+	}
+
+	// Claude PermissionRequest extracts command from tool_input.
+	claudePerm := createNotificationRequest{Agent: "claude", Source: "hook"}
+	if applyClaudeHookPayload([]byte(`{"hook_event_name":"PermissionRequest","tool_name":"Bash","tool_input":{"command":"swift test"}}`), &claudePerm) {
+		t.Fatalf("expected PermissionRequest not to be skipped")
+	}
+	if claudePerm.Kind != "permission" || claudePerm.Body != "swift test" {
+		t.Fatalf("unexpected Claude PermissionRequest payload: %+v", claudePerm)
+	}
+
+	// Claude Notification auth_success -> skipped.
+	claudeAuth := createNotificationRequest{Agent: "claude", Source: "hook"}
+	if !applyClaudeHookPayload([]byte(`{"hook_event_name":"Notification","notification_type":"auth_success","message":"Authenticated"}`), &claudeAuth) {
+		t.Fatalf("expected auth_success notification to be skipped")
+	}
+
+	// Codex PermissionRequest & legacy agent-turn-complete.
+	codexPerm := createNotificationRequest{Agent: "codex", Source: "hook"}
+	if applyCodexHookPayload([]byte(`{"hook_event_name":"PermissionRequest","tool_name":"shell","tool_input":{"command":"git push origin main"}}`), &codexPerm) {
+		t.Fatalf("expected Codex PermissionRequest not to be skipped")
+	}
+	if codexPerm.Kind != "permission" || codexPerm.Body != "git push origin main" {
+		t.Fatalf("unexpected Codex PermissionRequest payload: %+v", codexPerm)
+	}
+
+	codexLegacy := createNotificationRequest{Agent: "codex", Source: "hook"}
+	if applyCodexHookPayload([]byte(`{"type":"agent-turn-complete","last-assistant-message":"Finished refactoring parser."}`), &codexLegacy) {
+		t.Fatalf("expected Codex legacy turn complete not to be skipped")
+	}
+	if codexLegacy.Kind != "done" || codexLegacy.Body != "Finished refactoring parser." {
+		t.Fatalf("unexpected Codex legacy payload: %+v", codexLegacy)
+	}
+
+	// Gemini CLI Notification & AfterAgent.
+	geminiNotif := createNotificationRequest{Agent: "gemini", Source: "hook"}
+	if applyGeminiHookPayload([]byte(`{"event":"Notification","notification_type":"approval_required","message":"Run rm -rf dist"}`), &geminiNotif) {
+		t.Fatalf("expected Gemini Notification not to be skipped")
+	}
+	if geminiNotif.Kind != "permission" || geminiNotif.Body != "Run rm -rf dist" {
+		t.Fatalf("unexpected Gemini Notification payload: %+v", geminiNotif)
+	}
+
+	geminiDone := createNotificationRequest{Agent: "gemini", Source: "hook"}
+	if applyGeminiHookPayload([]byte(`{"event":"AfterAgent","status":"completed","last_output":"Updated tests."}`), &geminiDone) {
+		t.Fatalf("expected Gemini AfterAgent not to be skipped")
+	}
+	if geminiDone.Kind != "done" || geminiDone.Body != "Updated tests." {
+		t.Fatalf("unexpected Gemini AfterAgent payload: %+v", geminiDone)
+	}
 }
 
 func TestApplyAgyHookPayload(t *testing.T) {
@@ -100,16 +191,53 @@ func TestApplyAgyHookPayload(t *testing.T) {
 	if !applyAgyHookPayload([]byte(`{"hookEventName":"Stop","terminationReason":"USER_CANCELED"}`), &cancelReq) {
 		t.Fatalf("expected USER_CANCELED to be skipped")
 	}
+
+	// 4. PreToolUse ask_question -> attention with first question text.
+	askReq := createNotificationRequest{Agent: "agy", Source: "hook"}
+	askPayload := `{"hookEventName":"PreToolUse","toolCall":{"name":"ask_question","args":{"questions":[{"question":"Which target should we deploy to?","options":["Staging","Prod"]}]}}}`
+	if applyAgyHookPayload([]byte(askPayload), &askReq) {
+		t.Fatalf("expected PreToolUse ask_question not to be skipped")
+	}
+	if askReq.Kind != "attention" || askReq.Title != "Antigravity: Needs your input" || askReq.Body != "Which target should we deploy to?" {
+		t.Fatalf("unexpected ask_question payload: %+v", askReq)
+	}
+
+	// 5. PreToolUse run_command with BypassSandbox: true -> permission with command line.
+	bypassReq := createNotificationRequest{Agent: "agy", Source: "hook"}
+	bypassPayload := `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main","BypassSandbox":true}}}`
+	if applyAgyHookPayload([]byte(bypassPayload), &bypassReq) {
+		t.Fatalf("expected BypassSandbox run_command not to be skipped")
+	}
+	if bypassReq.Kind != "permission" || bypassReq.Title != "Antigravity: Approval requested" || bypassReq.Body != "git push origin main" {
+		t.Fatalf("unexpected BypassSandbox payload: %+v", bypassReq)
+	}
+
+	// 6. PreToolUse sandboxed run_command or unrelated tool -> skipped.
+	sandboxedReq := createNotificationRequest{Agent: "agy", Source: "hook"}
+	if !applyAgyHookPayload([]byte(`{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"go test ./...","BypassSandbox":false}}}`), &sandboxedReq) {
+		t.Fatalf("expected sandboxed run_command to be skipped")
+	}
+	otherReq := createNotificationRequest{Agent: "agy", Source: "hook"}
+	if !applyAgyHookPayload([]byte(`{"hookEventName":"PreToolUse","toolCall":{"name":"read_file","args":{"Path":"/tmp/a"}}}`), &otherReq) {
+		t.Fatalf("expected unrelated PreToolUse tool to be skipped")
+	}
 }
 
 func TestHookManagerInstallIdempotencyAndUninstall(t *testing.T) {
 	home := t.TempDir()
 	claudeDir := filepath.Join(home, ".claude")
 	geminiCfgDir := filepath.Join(home, ".gemini", "config")
+	codexDir := filepath.Join(home, ".codex")
 	if err := os.MkdirAll(claudeDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(geminiCfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(home, ".gemini", "settings.json"), []byte(`{"theme":"dark"}`), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -154,7 +282,7 @@ func TestHookManagerInstallIdempotencyAndUninstall(t *testing.T) {
 
 	// Initially detected, not installed.
 	st := hm.Status(true)
-	if !st.TmuxBellHookActive || len(st.Agents) != 2 {
+	if !st.TmuxBellHookActive || len(st.Agents) != 4 {
 		t.Fatalf("unexpected initial status: %+v", st)
 	}
 	for _, a := range st.Agents {
@@ -189,6 +317,31 @@ func TestHookManagerInstallIdempotencyAndUninstall(t *testing.T) {
 	if len(stopEntries) != 2 {
 		t.Fatalf("expected 1 custom + 1 Runnel Stop hook entry (idempotent), got %d: %+v", len(stopEntries), stopEntries)
 	}
+	preToolEntries, ok := hooksMap["PreToolUse"].([]any)
+	if !ok || len(preToolEntries) != 1 {
+		t.Fatalf("expected 1 Claude PreToolUse (AskUserQuestion) entry, got %+v", hooksMap["PreToolUse"])
+	}
+
+	// Verify Codex and Gemini hooks were installed cleanly while preserving Gemini theme.
+	codexObj, err := readJSONObject(filepath.Join(codexDir, "hooks.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	codexHooks := codexObj["hooks"].(map[string]any)
+	if len(codexHooks["PermissionRequest"].([]any)) != 1 || len(codexHooks["Stop"].([]any)) != 1 {
+		t.Fatalf("unexpected Codex hooks: %+v", codexHooks)
+	}
+	geminiObj, err := readJSONObject(filepath.Join(home, ".gemini", "settings.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if geminiObj["theme"] != "dark" {
+		t.Fatalf("lost existing Gemini CLI setting: %+v", geminiObj)
+	}
+	geminiHooks := geminiObj["hooks"].(map[string]any)
+	if len(geminiHooks["Notification"].([]any)) != 1 || len(geminiHooks["AfterAgent"].([]any)) != 1 {
+		t.Fatalf("unexpected Gemini CLI hooks: %+v", geminiHooks)
+	}
 
 	// Verify Agy hooks kept custom hook + added runnel-notify.
 	agyObj, err := readJSONObject(filepath.Join(geminiCfgDir, "hooks.json"))
@@ -200,6 +353,13 @@ func TestHookManagerInstallIdempotencyAndUninstall(t *testing.T) {
 	}
 	if _, ok := agyObj[agyHookEntryKey]; !ok {
 		t.Fatalf("missing %s entry: %+v", agyHookEntryKey, agyObj)
+	}
+	runnelEntry, _ := agyObj[agyHookEntryKey].(map[string]any)
+	if preTools, ok := runnelEntry["PreToolUse"].([]any); !ok || len(preTools) != 1 {
+		t.Fatalf("expected PreToolUse hook in %s, got %+v", agyHookEntryKey, runnelEntry)
+	}
+	if stops, ok := runnelEntry["Stop"].([]any); !ok || len(stops) != 1 {
+		t.Fatalf("expected Stop hook in %s, got %+v", agyHookEntryKey, runnelEntry)
 	}
 
 	// Uninstall removes only Runnel hooks and preserves user settings/hooks.
@@ -237,7 +397,7 @@ func TestHookManagerInstallIdempotencyAndUninstall(t *testing.T) {
 func TestNotificationHooksHTTPHandlers(t *testing.T) {
 	home := t.TempDir()
 	_ = os.MkdirAll(filepath.Join(home, ".claude"), 0o755)
-	_ = os.MkdirAll(filepath.Join(home, ".gemini"), 0o755)
+	_ = os.MkdirAll(filepath.Join(home, ".gemini", "config"), 0o755)
 
 	token := "super-secret-hooks-token-1234567890"
 	srv := NewServer(NewTmuxClient("nonexistent-socket-for-hooks-test"), token, ServerConfig{
@@ -248,7 +408,7 @@ func TestNotificationHooksHTTPHandlers(t *testing.T) {
 	ts := httptest.NewServer(srv.Handler())
 	defer ts.Close()
 
-	// 1. GET /notifications/hooks reports detected, not installed.
+	// 1. GET /notifications/hooks reports all 4 supported agents (claude + agy detected).
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/notifications/hooks", nil)
 	req.Header.Set("Authorization", "Bearer "+token)
 	resp, err := http.DefaultClient.Do(req)
@@ -260,11 +420,11 @@ func TestNotificationHooksHTTPHandlers(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK || len(st.Agents) != 2 {
+	if resp.StatusCode != http.StatusOK || len(st.Agents) != 4 {
 		t.Fatalf("unexpected GET status: code=%d body=%+v", resp.StatusCode, st)
 	}
 
-	// 2. POST /notifications/hooks {enabled: true} installs both.
+	// 2. POST /notifications/hooks {enabled: true} installs for detected agents.
 	postReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/notifications/hooks", bytes.NewBufferString(`{"enabled":true}`))
 	postReq.Header.Set("Authorization", "Bearer "+token)
 	postReq.Header.Set("Content-Type", "application/json")
@@ -279,8 +439,8 @@ func TestNotificationHooksHTTPHandlers(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d", postResp.StatusCode)
 	}
 	for _, a := range installed.Agents {
-		if !a.Installed {
-			t.Fatalf("expected %s installed, got %+v", a.ID, a)
+		if a.Detected && !a.Installed {
+			t.Fatalf("expected detected agent %s to be installed, got %+v", a.ID, a)
 		}
 	}
 

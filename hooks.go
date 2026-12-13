@@ -257,12 +257,57 @@ var errorSubstrings = []string{
 	"segmentation fault",
 }
 
+var attentionPromptPhrases = []string{
+	"enter to select",
+	"select an option",
+	"choose an option",
+	"type your answer",
+	"waiting for your input",
+	"waiting for input",
+	"space to toggle",
+	"other (type your",
+}
+
+// inferAgentFromContext tries command first, then tmux window name, then pane text cues
+// so Node/Python/semver-wrapped CLIs (where pane_current_command is "node" or "2.1.7")
+// are still recognized for accurate bell classification.
+func inferAgentFromContext(command, windowName, paneText string) string {
+	if a := inferAgentFromCommand(command); a != "" {
+		return a
+	}
+	if a := inferAgentFromCommand(windowName); a != "" {
+		return a
+	}
+	lines := tailNonEmptyLines(paneText, 12)
+	joined := strings.ToLower(strings.Join(lines, "\n"))
+	switch {
+	case strings.Contains(joined, "claude code") || strings.Contains(joined, "claude-code"):
+		return "claude"
+	case strings.Contains(joined, "antigravity") || strings.Contains(joined, "/grill-me"):
+		return "agy"
+	case strings.Contains(joined, "openai codex") || strings.Contains(joined, "codex cli"):
+		return "codex"
+	case strings.Contains(joined, "gemini cli") || strings.Contains(joined, "gemini-cli"):
+		return "gemini"
+	case strings.Contains(joined, "opencode"):
+		return "opencode"
+	case strings.Contains(joined, "aider"):
+		return "aider"
+	default:
+		return ""
+	}
+}
+
 // classifyBellPaneOutput inspects the bottom lines of a tmux pane that just rang the terminal bell
-// and classifies the event into permission / error / done / bell with a concise title and body.
+// and classifies the event into permission / attention / error / done / bell with a concise title and body.
 func classifyBellPaneOutput(paneText, command, agent string) (kind, title, body string) {
+	return classifyBellPaneOutputWithContext(paneText, command, agent, "")
+}
+
+func classifyBellPaneOutputWithContext(paneText, command, agent, windowName string) (kind, title, body string) {
 	resolvedAgent := strings.TrimSpace(agent)
 	if resolvedAgent == "" {
-		resolvedAgent = inferAgentFromCommand(command)
+		resolvedAgent = inferAgentFromContext(command, windowName, paneText)
 	}
 
 	lines := tailNonEmptyLines(paneText, 16)
@@ -279,7 +324,12 @@ func classifyBellPaneOutput(paneText, command, agent string) (kind, title, body 
 		return "permission", defaultTitleForKind("permission", resolvedAgent, ""), extractPermissionContext(permWindow)
 	}
 
-	// 2. Explicit failure / error output (inspect bottom 8 lines).
+	// 2. Interactive question / choice prompt needing user input.
+	if isAttentionPrompt(permWindow) {
+		return "attention", defaultTitleForKind("attention", resolvedAgent, ""), extractPermissionContext(permWindow)
+	}
+
+	// 3. Explicit failure / error output (inspect bottom 8 lines).
 	errWindow := lines
 	if len(errWindow) > 8 {
 		errWindow = errWindow[len(errWindow)-8:]
@@ -288,7 +338,7 @@ func classifyBellPaneOutput(paneText, command, agent string) (kind, title, body 
 		return "error", defaultTitleForKind("error", resolvedAgent, ""), errLine
 	}
 
-	// 3. Idle coding agent back at prompt -> task completed (only when an agent is recognized).
+	// 4. Idle coding agent back at prompt -> task completed (only when an agent is recognized).
 	if resolvedAgent != "" {
 		doneWindow := lines
 		if len(doneWindow) > 6 {
@@ -299,8 +349,24 @@ func classifyBellPaneOutput(paneText, command, agent string) (kind, title, body 
 		}
 	}
 
-	// 4. Default fallback: generic bell.
+	// 5. Default fallback: generic bell.
 	return "bell", "", ""
+}
+
+func isAttentionPrompt(lines []string) bool {
+	for _, rawLine := range lines {
+		line := strings.TrimSpace(strings.Trim(rawLine, "│┃|"))
+		if isDecorativeLine(line) {
+			continue
+		}
+		lower := strings.ToLower(line)
+		for _, phrase := range attentionPromptPhrases {
+			if strings.Contains(lower, phrase) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isPermissionPrompt(lines []string) bool {
@@ -405,7 +471,7 @@ func isIdleAgentPrompt(lines []string) bool {
 	return false
 }
 
-// MARK: - Native Agent Hooks Manager (Claude Code & Antigravity)
+// MARK: - Native Agent Hooks Manager (Claude Code, Antigravity, Codex CLI, Gemini CLI)
 
 type HookManager struct {
 	HomeDir    string
@@ -431,6 +497,14 @@ func (m HookManager) agyHooksPath() string {
 	return filepath.Join(m.HomeDir, ".gemini", "config", "hooks.json")
 }
 
+func (m HookManager) codexHooksPath() string {
+	return filepath.Join(m.HomeDir, ".codex", "hooks.json")
+}
+
+func (m HookManager) geminiSettingsPath() string {
+	return filepath.Join(m.HomeDir, ".gemini", "settings.json")
+}
+
 func (m HookManager) claudeDetected() bool {
 	if info, err := os.Stat(filepath.Join(m.HomeDir, ".claude")); err == nil && info.IsDir() {
 		return true
@@ -440,10 +514,29 @@ func (m HookManager) claudeDetected() bool {
 }
 
 func (m HookManager) agyDetected() bool {
-	if info, err := os.Stat(filepath.Join(m.HomeDir, ".gemini")); err == nil && info.IsDir() {
+	if info, err := os.Stat(filepath.Join(m.HomeDir, ".gemini", "config")); err == nil && info.IsDir() {
+		return true
+	}
+	if info, err := os.Stat(filepath.Join(m.HomeDir, ".gemini", "antigravity-cli")); err == nil && info.IsDir() {
 		return true
 	}
 	_, err := m.lookPath("agy")
+	return err == nil
+}
+
+func (m HookManager) codexDetected() bool {
+	if info, err := os.Stat(filepath.Join(m.HomeDir, ".codex")); err == nil && info.IsDir() {
+		return true
+	}
+	_, err := m.lookPath("codex")
+	return err == nil
+}
+
+func (m HookManager) geminiDetected() bool {
+	if info, err := os.Stat(m.geminiSettingsPath()); err == nil && !info.IsDir() {
+		return true
+	}
+	_, err := m.lookPath("gemini")
 	return err == nil
 }
 
@@ -463,10 +556,37 @@ func (m HookManager) Status(tmuxBellActive bool) NotificationHooksStatusResponse
 			Installed:  isAgyHookInstalled(m.agyHooksPath()),
 			ConfigPath: m.agyHooksPath(),
 		},
+		{
+			ID:         "codex",
+			Name:       "Codex CLI",
+			Detected:   m.codexDetected(),
+			Installed:  isCodexHookInstalled(m.codexHooksPath()),
+			ConfigPath: m.codexHooksPath(),
+		},
+		{
+			ID:         "gemini",
+			Name:       "Gemini CLI",
+			Detected:   m.geminiDetected(),
+			Installed:  isGeminiHookInstalled(m.geminiSettingsPath()),
+			ConfigPath: m.geminiSettingsPath(),
+		},
 	}
 	return NotificationHooksStatusResponse{
 		TmuxBellHookActive: tmuxBellActive,
 		Agents:             agents,
+	}
+}
+
+func formatAgentNameList(names []string) string {
+	switch len(names) {
+	case 0:
+		return ""
+	case 1:
+		return names[0]
+	case 2:
+		return names[0] + " and " + names[1]
+	default:
+		return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1]
 	}
 }
 
@@ -482,8 +602,12 @@ func (m HookManager) SetEnabled(enabled bool, requestedAgents []string, tmuxBell
 				targets["claude"] = true
 			case "agy", "antigravity":
 				targets["agy"] = true
+			case "codex", "codex-cli":
+				targets["codex"] = true
+			case "gemini", "gemini-cli":
+				targets["gemini"] = true
 			default:
-				return status, fmt.Errorf("unsupported agent %q (supported: claude, agy)", a)
+				return status, fmt.Errorf("unsupported agent %q (supported: claude, agy, codex, gemini)", a)
 			}
 		}
 	} else {
@@ -535,12 +659,40 @@ func (m HookManager) SetEnabled(enabled bool, requestedAgents []string, tmuxBell
 		changedNames = append(changedNames, "Antigravity (agy)")
 	}
 
+	if targets["codex"] {
+		cmd := buildNotifyCLICommand(m.ExecPath, "--from-codex-hook", m.Addr, m.SocketName, m.TokenFile)
+		if enabled {
+			if err := installCodexHooks(m.codexHooksPath(), cmd); err != nil {
+				return status, fmt.Errorf("install Codex CLI hooks: %w", err)
+			}
+		} else {
+			if err := uninstallCodexHooks(m.codexHooksPath()); err != nil {
+				return status, fmt.Errorf("uninstall Codex CLI hooks: %w", err)
+			}
+		}
+		changedNames = append(changedNames, "Codex CLI")
+	}
+
+	if targets["gemini"] {
+		cmd := buildNotifyCLICommand(m.ExecPath, "--from-gemini-hook", m.Addr, m.SocketName, m.TokenFile)
+		if enabled {
+			if err := installGeminiHooks(m.geminiSettingsPath(), cmd); err != nil {
+				return status, fmt.Errorf("install Gemini CLI hooks: %w", err)
+			}
+		} else {
+			if err := uninstallGeminiHooks(m.geminiSettingsPath()); err != nil {
+				return status, fmt.Errorf("uninstall Gemini CLI hooks: %w", err)
+			}
+		}
+		changedNames = append(changedNames, "Gemini CLI")
+	}
+
 	updated := m.Status(tmuxBellActive)
 	if len(changedNames) > 0 {
 		if enabled {
-			updated.Summary = "Installed native hooks for " + strings.Join(changedNames, " and ")
+			updated.Summary = "Installed native hooks for " + formatAgentNameList(changedNames)
 		} else {
-			updated.Summary = "Removed native hooks for " + strings.Join(changedNames, " and ")
+			updated.Summary = "Removed native hooks for " + formatAgentNameList(changedNames)
 		}
 	} else if !enabled {
 		updated.Summary = "No native agent hooks were installed"
@@ -548,43 +700,25 @@ func (m HookManager) SetEnabled(enabled bool, requestedAgents []string, tmuxBell
 	return updated, nil
 }
 
-// --- Claude Code (~/.claude/settings.json) ---
+// --- Shared JSON Event Hooks (Claude Code, Codex CLI, Gemini CLI) ---
 
-var claudeHookEvents = []string{"Notification", "PermissionRequest", "Stop"}
-
-func isRunnelClaudeCommand(cmd string) bool {
-	return strings.Contains(cmd, "notify --from-claude-hook") || strings.Contains(cmd, "notify -from-claude-hook")
+type jsonHookEventSpec struct {
+	Event   string
+	Matcher string
+	Name    string
+	Timeout int
 }
 
-func isClaudeHookInstalled(path string) bool {
-	root, err := readJSONObject(path)
-	if err != nil || root == nil {
-		return false
-	}
-	hooksMap, ok := root["hooks"].(map[string]any)
-	if !ok {
-		return false
-	}
-	for _, ev := range claudeHookEvents {
-		entries, ok := hooksMap[ev].([]any)
-		if !ok {
-			continue
-		}
-		for _, entry := range entries {
-			if claudeEntryHasRunnelCommand(entry) {
-				return true
-			}
-		}
-	}
-	return false
+func isRunnelHookCommand(cmd, flagName string) bool {
+	return strings.Contains(cmd, "notify --"+flagName) || strings.Contains(cmd, "notify -"+flagName)
 }
 
-func claudeEntryHasRunnelCommand(entry any) bool {
+func jsonHookEntryMatches(entry any, flagName string) bool {
 	obj, ok := entry.(map[string]any)
 	if !ok {
 		return false
 	}
-	if cmd, ok := obj["command"].(string); ok && isRunnelClaudeCommand(cmd) {
+	if cmd, ok := obj["command"].(string); ok && isRunnelHookCommand(cmd, flagName) {
 		return true
 	}
 	inner, ok := obj["hooks"].([]any)
@@ -596,17 +730,17 @@ func claudeEntryHasRunnelCommand(entry any) bool {
 		if !ok {
 			continue
 		}
-		if cmd, ok := hObj["command"].(string); ok && isRunnelClaudeCommand(cmd) {
+		if cmd, ok := hObj["command"].(string); ok && isRunnelHookCommand(cmd, flagName) {
 			return true
 		}
 	}
 	return false
 }
 
-func filterNonRunnelClaudeEntries(entries []any) []any {
+func filterNonRunnelJSONHookEntries(entries []any, flagName string) []any {
 	out := make([]any, 0, len(entries))
 	for _, entry := range entries {
-		if claudeEntryHasRunnelCommand(entry) {
+		if jsonHookEntryMatches(entry, flagName) {
 			// If an entry group mixes Runnel and non-Runnel hooks, strip only Runnel hooks.
 			obj, ok := entry.(map[string]any)
 			if !ok {
@@ -620,7 +754,7 @@ func filterNonRunnelClaudeEntries(entries []any) []any {
 			for _, h := range inner {
 				hObj, ok := h.(map[string]any)
 				if ok {
-					if cmd, ok := hObj["command"].(string); ok && isRunnelClaudeCommand(cmd) {
+					if cmd, ok := hObj["command"].(string); ok && isRunnelHookCommand(cmd, flagName) {
 						continue
 					}
 				}
@@ -641,7 +775,30 @@ func filterNonRunnelClaudeEntries(entries []any) []any {
 	return out
 }
 
-func installClaudeHooks(path, command string) error {
+func isJSONEventHookInstalled(path, flagName string, events []string) bool {
+	root, err := readJSONObject(path)
+	if err != nil || root == nil {
+		return false
+	}
+	hooksMap, ok := root["hooks"].(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, ev := range events {
+		entries, ok := hooksMap[ev].([]any)
+		if !ok {
+			continue
+		}
+		for _, entry := range entries {
+			if jsonHookEntryMatches(entry, flagName) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func installJSONEventHooks(path, flagName, command string, specs []jsonHookEventSpec) error {
 	root, err := readJSONObject(path)
 	if err != nil {
 		return err
@@ -655,28 +812,33 @@ func installClaudeHooks(path, command string) error {
 		hooksMap = make(map[string]any)
 	}
 
-	runnelEntry := map[string]any{
-		"matcher": "",
-		"hooks": []any{
-			map[string]any{
-				"type":    "command",
-				"command": command,
-			},
-		},
-	}
-
-	for _, ev := range claudeHookEvents {
-		var existing []any
-		if arr, ok := hooksMap[ev].([]any); ok {
-			existing = filterNonRunnelClaudeEntries(arr)
+	for _, spec := range specs {
+		handler := map[string]any{
+			"type":    "command",
+			"command": command,
 		}
-		hooksMap[ev] = append(existing, runnelEntry)
+		if spec.Name != "" {
+			handler["name"] = spec.Name
+		}
+		if spec.Timeout > 0 {
+			handler["timeout"] = spec.Timeout
+		}
+		runnelEntry := map[string]any{
+			"matcher": spec.Matcher,
+			"hooks":   []any{handler},
+		}
+
+		var existing []any
+		if arr, ok := hooksMap[spec.Event].([]any); ok {
+			existing = filterNonRunnelJSONHookEntries(arr, flagName)
+		}
+		hooksMap[spec.Event] = append(existing, runnelEntry)
 	}
 	root["hooks"] = hooksMap
 	return writeJSONFileAtomic(path, root)
 }
 
-func uninstallClaudeHooks(path string) error {
+func uninstallJSONEventHooks(path, flagName string, events []string) error {
 	if _, err := os.Stat(path); os.IsNotExist(err) {
 		return nil
 	}
@@ -691,12 +853,12 @@ func uninstallClaudeHooks(path string) error {
 	if !ok || hooksMap == nil {
 		return nil
 	}
-	for _, ev := range claudeHookEvents {
+	for _, ev := range events {
 		arr, ok := hooksMap[ev].([]any)
 		if !ok {
 			continue
 		}
-		kept := filterNonRunnelClaudeEntries(arr)
+		kept := filterNonRunnelJSONHookEntries(arr, flagName)
 		if len(kept) == 0 {
 			delete(hooksMap, ev)
 		} else {
@@ -709,6 +871,71 @@ func uninstallClaudeHooks(path string) error {
 		root["hooks"] = hooksMap
 	}
 	return writeJSONFileAtomic(path, root)
+}
+
+// --- Claude Code (~/.claude/settings.json) ---
+
+var claudeHookEvents = []string{"PreToolUse", "Notification", "PermissionRequest", "Stop"}
+
+var claudeHookSpecs = []jsonHookEventSpec{
+	{Event: "PreToolUse", Matcher: "AskUserQuestion"},
+	{Event: "Notification", Matcher: ""},
+	{Event: "PermissionRequest", Matcher: ""},
+	{Event: "Stop", Matcher: ""},
+}
+
+func isClaudeHookInstalled(path string) bool {
+	return isJSONEventHookInstalled(path, "from-claude-hook", claudeHookEvents)
+}
+
+func installClaudeHooks(path, command string) error {
+	return installJSONEventHooks(path, "from-claude-hook", command, claudeHookSpecs)
+}
+
+func uninstallClaudeHooks(path string) error {
+	return uninstallJSONEventHooks(path, "from-claude-hook", claudeHookEvents)
+}
+
+// --- OpenAI Codex CLI (~/.codex/hooks.json) ---
+
+var codexHookEvents = []string{"PermissionRequest", "Stop"}
+
+var codexHookSpecs = []jsonHookEventSpec{
+	{Event: "PermissionRequest", Matcher: "", Timeout: 5},
+	{Event: "Stop", Matcher: "", Timeout: 5},
+}
+
+func isCodexHookInstalled(path string) bool {
+	return isJSONEventHookInstalled(path, "from-codex-hook", codexHookEvents)
+}
+
+func installCodexHooks(path, command string) error {
+	return installJSONEventHooks(path, "from-codex-hook", command, codexHookSpecs)
+}
+
+func uninstallCodexHooks(path string) error {
+	return uninstallJSONEventHooks(path, "from-codex-hook", codexHookEvents)
+}
+
+// --- Gemini CLI (~/.gemini/settings.json) ---
+
+var geminiHookEvents = []string{"Notification", "AfterAgent"}
+
+var geminiHookSpecs = []jsonHookEventSpec{
+	{Event: "Notification", Matcher: "*", Name: "runnel-notify", Timeout: 5000},
+	{Event: "AfterAgent", Matcher: "*", Name: "runnel-notify", Timeout: 5000},
+}
+
+func isGeminiHookInstalled(path string) bool {
+	return isJSONEventHookInstalled(path, "from-gemini-hook", geminiHookEvents)
+}
+
+func installGeminiHooks(path, command string) error {
+	return installJSONEventHooks(path, "from-gemini-hook", command, geminiHookSpecs)
+}
+
+func uninstallGeminiHooks(path string) error {
+	return uninstallJSONEventHooks(path, "from-gemini-hook", geminiHookEvents)
 }
 
 // --- Antigravity / agy (~/.gemini/config/hooks.json) ---
@@ -737,7 +964,18 @@ func installAgyHooks(path, command string) error {
 	if root == nil {
 		root = make(map[string]any)
 	}
+	handler := map[string]any{
+		"type":    "command",
+		"command": command,
+		"timeout": 5,
+	}
 	root[agyHookEntryKey] = map[string]any{
+		"PreToolUse": []any{
+			map[string]any{
+				"matcher": "ask_question|run_command",
+				"hooks":   []any{handler},
+			},
+		},
 		"Stop": []any{
 			map[string]any{
 				"type":    "command",
@@ -857,10 +1095,17 @@ func (s *Server) hookManager() HookManager {
 	}
 }
 
+const bellHookRecheckInterval = 30 * time.Second
+
 // ensureTmuxBellHookAsync ensures the in-memory tmux alert-bell hook is installed
-// whenever a tmux server becomes active (e.g. if tmux started after runneld booted).
+// whenever a tmux server is active, re-verifying periodically so tmux server restarts
+// do not permanently drop alert-bell notifications.
 func (s *Server) ensureTmuxBellHookAsync() {
-	if s.cfg.DisableAutoBellHook || s.bellHookInstalled.Load() {
+	if s.cfg.DisableAutoBellHook {
+		return
+	}
+	lastChecked := s.bellHookCheckedAt.Load()
+	if lastChecked > 0 && time.Since(time.Unix(0, lastChecked)) < bellHookRecheckInterval {
 		return
 	}
 	if !s.bellHookMu.TryLock() {
@@ -868,14 +1113,18 @@ func (s *Server) ensureTmuxBellHookAsync() {
 	}
 	go func() {
 		defer s.bellHookMu.Unlock()
-		if s.bellHookInstalled.Load() {
+		if lc := s.bellHookCheckedAt.Load(); lc > 0 && time.Since(time.Unix(0, lc)) < bellHookRecheckInterval {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
+		if s.tmux.IsBellHookActive(ctx) {
+			s.bellHookCheckedAt.Store(time.Now().UnixNano())
+			return
+		}
 		hm := s.hookManager()
 		if err := s.tmux.EnsureBellHook(ctx, hm.ExecPath, hm.Addr, hm.TokenFile); err == nil {
-			s.bellHookInstalled.Store(true)
+			s.bellHookCheckedAt.Store(time.Now().UnixNano())
 			slog.Info("registered in-memory tmux alert-bell hook")
 		}
 	}()
@@ -889,9 +1138,11 @@ func (s *Server) handleNotificationHooksStatus(w http.ResponseWriter, r *http.Re
 	if !tmuxActive && !s.cfg.DisableAutoBellHook {
 		hm := s.hookManager()
 		if err := s.tmux.EnsureBellHook(ctx, hm.ExecPath, hm.Addr, hm.TokenFile); err == nil {
-			s.bellHookInstalled.Store(true)
+			s.bellHookCheckedAt.Store(time.Now().UnixNano())
 			tmuxActive = true
 		}
+	} else if tmuxActive {
+		s.bellHookCheckedAt.Store(time.Now().UnixNano())
 	}
 	writeJSON(w, http.StatusOK, s.hookManager().Status(tmuxActive))
 }
@@ -931,7 +1182,7 @@ func runHooksCommand(args []string) int {
 	addr := fs.String("addr", envOrDefault("RUNNELD_ADDR", ":7681"), "runneld listen address")
 	socketName := fs.String("socket", os.Getenv("TMUX_SOCKET"), "Optional tmux socket name (-L)")
 	tokenFile := fs.String("token-file", "", "Optional token file override")
-	agentFlag := fs.String("agent", "", "Comma-separated agents to target (claude,agy); defaults to detected agents")
+	agentFlag := fs.String("agent", "", "Comma-separated agents to target (claude,agy,codex,gemini); defaults to detected agents")
 	if err := fs.Parse(flagArgs); err != nil {
 		return 2
 	}

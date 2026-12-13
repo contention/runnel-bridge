@@ -94,3 +94,23 @@ All routes except `GET /health` require `Authorization: Bearer <token>` (failed 
 - `GET /tailscale/status` — tailnet status, MagicDNS hostname, Tailscale IPs, active `tailscale serve`/`funnel` routes, and detected listening local ports
 - `POST /tailscale/serve/start` — start `tailscale serve` (or `funnel`) for a local port (`{"port":3000,"https_port":443,"path":"/","funnel":false}`)
 - `POST /tailscale/serve/stop` — stop a route (`{"https_port":443,"path":"/"}`) or reset all routes (`{"reset":true}`)
+
+### Notifications & Agent Hooks
+- `GET /notifications?unread=1` — list unread notifications
+- `POST /notifications` — create a notification (`session`, `window_id`, `pane_id`, `kind`, `agent`, `title`, `body`)
+- `POST /notifications/ack` — mark notifications read (`id`, `session`, `window_id`, `pane_id`, or `all: true`)
+- `GET /notifications/hooks` / `POST /notifications/hooks` — inspect or toggle native agent hooks (`claude`, `agy`, `codex`, `gemini`) and tmux `alert-bell` status
+- `WS /events` — real-time notification & ack stream with initial unread snapshot
+
+#### Setting up notifications for CLI agents
+- **Automatic (zero-config):** `runneld` registers an in-memory `tmux` `alert-bell[99]` hook automatically for any CLI agent or command that rings the terminal bell (`\a`), classifying permission prompts, input questions, errors, and completions.
+- **Native hooks (Claude Code, Antigravity `agy`, Codex CLI, Gemini CLI):**
+  ```bash
+  runneld hooks install
+  ```
+  Or toggle individual detected agents directly inside **Host Settings** in the Runnel iOS app.
+- **Custom agents / shell commands (OpenCode, Aider, build scripts):**
+  Inside any `tmux` pane, `runneld notify` auto-detects session, window, and pane from `$TMUX_PANE`:
+  ```bash
+  make test && runneld notify --kind done --title "Tests passed" || runneld notify --kind error --title "Tests failed"
+  ```
