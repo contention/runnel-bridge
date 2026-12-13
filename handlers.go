@@ -313,6 +313,7 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("POST /git/commit", s.requireWritable(s.handleGitCommit))
 	authed.HandleFunc("POST /git/push", s.requireWritable(s.handleGitPush))
 	authed.HandleFunc("POST /git/pull", s.requireWritable(s.handleGitPull))
+	authed.HandleFunc("POST /git/fetch", s.requireWritable(s.handleGitFetch))
 	authed.HandleFunc("GET /git/branches", s.handleGitBranches)
 	authed.HandleFunc("POST /git/checkout", s.requireWritable(s.handleGitCheckout))
 	authed.HandleFunc("POST /git/branch/delete", s.requireWritable(s.handleGitDeleteBranch))

@@ -846,3 +846,218 @@ func TestUnitCheckTmuxCachedNegativeAndConcurrent(t *testing.T) {
 		t.Fatalf("expected negative tmux check timestamp to be cached")
 	}
 }
+
+func TestUnitParseUpstreamTrackAndFetchSummary(t *testing.T) {
+	if a, b, gone := parseUpstreamTrack(false, ""); a != nil || b != nil || gone {
+		t.Fatalf("expected nil/nil/false without upstream, got %v/%v/%v", a, b, gone)
+	}
+	if a, b, gone := parseUpstreamTrack(true, ""); a == nil || b == nil || *a != 0 || *b != 0 || gone {
+		t.Fatalf("expected 0/0/false for synced upstream, got %v/%v/%v", a, b, gone)
+	}
+	if a, b, gone := parseUpstreamTrack(true, "[ahead 3, behind 2]"); a == nil || b == nil || *a != 3 || *b != 2 || gone {
+		t.Fatalf("expected 3/2/false, got %v/%v/%v", a, b, gone)
+	}
+	if a, b, gone := parseUpstreamTrack(true, "[gone]"); a != nil || b != nil || !gone {
+		t.Fatalf("expected nil/nil/true for gone upstream, got %v/%v/%v", a, b, gone)
+	}
+
+	if got := summarizeGitFetchOutput(""); got != "Fetched · up to date" {
+		t.Fatalf("unexpected empty fetch summary: %q", got)
+	}
+	sample := "From /tmp/origin.git\n   1111111..2222222  main -> origin/main\n * [new branch] feat/x -> origin/feat/x\n - [deleted] (none) -> origin/feat/old\n"
+	if got := summarizeGitFetchOutput(sample); got != "Fetched · 1 updated, 1 new, 1 pruned" {
+		t.Fatalf("unexpected mixed fetch summary: %q", got)
+	}
+}
+
+func TestUnitGitBranchDivergenceUpstreamStateAndFetch(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+
+	tmp := t.TempDir()
+	remote := filepath.Join(tmp, "origin.git")
+	repo := filepath.Join(tmp, "repo")
+	peer := filepath.Join(tmp, "peer")
+
+	mustGit := func(dir string, args ...string) {
+		t.Helper()
+		full := args
+		if dir != "" {
+			full = append([]string{"-C", dir}, args...)
+		}
+		cmd := exec.Command("git", full...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	writeFile := func(dir, name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// 1. Set up bare origin and primary clone on main.
+	mustGit("", "init", "--bare", "-b", "main", remote)
+	mustGit("", "clone", remote, repo)
+	mustGit(repo, "config", "user.name", "Test")
+	mustGit(repo, "config", "user.email", "test@example.com")
+	writeFile(repo, "README.md", "v1\n")
+	mustGit(repo, "add", "README.md")
+	mustGit(repo, "commit", "-m", "initial")
+	mustGit(repo, "push", "-u", "origin", "main")
+	mustGit(repo, "remote", "set-head", "origin", "main")
+
+	// 2. Create feat/merged (at main, already merged).
+	mustGit(repo, "switch", "-c", "feat/merged")
+	mustGit(repo, "switch", "main")
+
+	// 3. Create feat/gone, push it, then delete it on origin from a peer clone.
+	mustGit(repo, "switch", "-c", "feat/gone")
+	writeFile(repo, "gone.txt", "gone\n")
+	mustGit(repo, "add", "gone.txt")
+	mustGit(repo, "commit", "-m", "gone commit")
+	mustGit(repo, "push", "-u", "origin", "feat/gone")
+
+	// 4. Create feat/diverged: 1 pushed commit + 1 unpushed commit (total 2 ahead of base).
+	mustGit(repo, "switch", "main")
+	mustGit(repo, "switch", "-c", "feat/diverged")
+	writeFile(repo, "div1.txt", "1\n")
+	mustGit(repo, "add", "div1.txt")
+	mustGit(repo, "commit", "-m", "div 1")
+	mustGit(repo, "push", "-u", "origin", "feat/diverged")
+	writeFile(repo, "div2.txt", "2\n")
+	mustGit(repo, "add", "div2.txt")
+	mustGit(repo, "commit", "-m", "div 2 unpushed")
+
+	// 5. Create feat/local (never pushed, 1 commit ahead).
+	mustGit(repo, "switch", "main")
+	mustGit(repo, "switch", "-c", "feat/local")
+	writeFile(repo, "local.txt", "local\n")
+	mustGit(repo, "add", "local.txt")
+	mustGit(repo, "commit", "-m", "local wip")
+
+	// 6. From a peer clone, advance origin/main by 1 commit and delete origin/feat/gone.
+	mustGit("", "clone", remote, peer)
+	mustGit(peer, "config", "user.name", "Peer")
+	mustGit(peer, "config", "user.email", "peer@example.com")
+	writeFile(peer, "main-update.txt", "from peer\n")
+	mustGit(peer, "add", "main-update.txt")
+	mustGit(peer, "commit", "-m", "peer main commit")
+	mustGit(peer, "push", "origin", "main")
+	mustGit(peer, "push", "origin", "--delete", "feat/gone")
+
+	const token = "unit-test-token-value-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	doReq := func(method, target string, body any) *httptest.ResponseRecorder {
+		var rdr *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			rdr = bytes.NewReader(b)
+		} else {
+			rdr = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, target, rdr)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 7. POST /git/fetch prunes origin/feat/gone and updates origin/main.
+	rec := doReq(http.MethodPost, "/git/fetch", map[string]any{"path": repo, "prune": true})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /git/fetch, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var fetchResp GitActionResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &fetchResp); err != nil {
+		t.Fatalf("decode /git/fetch: %v", err)
+	}
+	if !strings.Contains(fetchResp.Summary, "updated") || !strings.Contains(fetchResp.Summary, "pruned") {
+		t.Fatalf("expected fetch summary to mention updated and pruned, got %q (raw=%q)", fetchResp.Summary, fetchResp.Output)
+	}
+
+	// Read-only mode blocks POST /git/fetch.
+	roSrv := NewServer(NewTmuxClient("unused"), token, ServerConfig{ReadOnly: true})
+	roReq := httptest.NewRequest(http.MethodPost, "/git/fetch", strings.NewReader(`{"path":"`+repo+`"}`))
+	roReq.Header.Set("Authorization", "Bearer "+token)
+	roRec := httptest.NewRecorder()
+	roSrv.Handler().ServeHTTP(roRec, roReq)
+	if roRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for /git/fetch in read-only mode, got %d", roRec.Code)
+	}
+
+	// 8. GET /git/branches reports default_branch, base divergence, upstream sync, and gone state.
+	rec = doReq(http.MethodGet, "/git/branches?path="+url.QueryEscape(repo), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /git/branches, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var brResp GitBranchesResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &brResp); err != nil {
+		t.Fatalf("decode /git/branches: %v", err)
+	}
+	if brResp.DefaultBranch != "main" {
+		t.Fatalf("expected default_branch=main, got %q", brResp.DefaultBranch)
+	}
+	byName := make(map[string]GitBranch, len(brResp.Branches))
+	for _, b := range brResp.Branches {
+		byName[b.Name] = b
+	}
+
+	mainBr := byName["main"]
+	if !mainBr.IsDefault || mainBr.AheadBase != nil || mainBr.BehindBase != nil {
+		t.Fatalf("unexpected main branch metadata: %+v", mainBr)
+	}
+	if mainBr.BehindUpstream == nil || *mainBr.BehindUpstream != 1 || mainBr.AheadUpstream == nil || *mainBr.AheadUpstream != 0 {
+		t.Fatalf("expected main to be 0 ahead / 1 behind origin/main, got %+v", mainBr)
+	}
+
+	divBr := byName["feat/diverged"]
+	if divBr.AheadBase == nil || *divBr.AheadBase != 2 || divBr.BehindBase == nil || *divBr.BehindBase != 1 {
+		t.Fatalf("expected feat/diverged to be +2 -1 vs origin/main, got %+v", divBr)
+	}
+	if divBr.AheadUpstream == nil || *divBr.AheadUpstream != 1 || divBr.BehindUpstream == nil || *divBr.BehindUpstream != 0 {
+		t.Fatalf("expected feat/diverged to be 1 ahead / 0 behind upstream, got %+v", divBr)
+	}
+
+	localBr := byName["feat/local"]
+	if localBr.Upstream != "" || localBr.AheadUpstream != nil || localBr.UpstreamGone {
+		t.Fatalf("expected feat/local to have no upstream, got %+v", localBr)
+	}
+	if localBr.AheadBase == nil || *localBr.AheadBase != 1 || localBr.BehindBase == nil || *localBr.BehindBase != 1 {
+		t.Fatalf("expected feat/local to be +1 -1 vs origin/main, got %+v", localBr)
+	}
+
+	goneBr := byName["feat/gone"]
+	if !goneBr.UpstreamGone {
+		t.Fatalf("expected feat/gone to have upstream_gone=true, got %+v", goneBr)
+	}
+	if goneBr.AheadBase == nil || *goneBr.AheadBase != 1 || goneBr.BehindBase == nil || *goneBr.BehindBase != 1 {
+		t.Fatalf("expected feat/gone to be +1 -1 vs origin/main, got %+v", goneBr)
+	}
+
+	mergedBr := byName["feat/merged"]
+	if !mergedBr.Merged {
+		t.Fatalf("expected feat/merged to be merged into origin/main, got %+v", mergedBr)
+	}
+
+	// 9. Switch to feat/gone and verify GET /git/status exposes default_branch, base divergence, and upstream_gone.
+	mustGit(repo, "switch", "feat/gone")
+	rec = doReq(http.MethodGet, "/git/status?path="+url.QueryEscape(repo), nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /git/status, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var stResp GitStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &stResp); err != nil {
+		t.Fatalf("decode /git/status: %v", err)
+	}
+	if stResp.DefaultBranch != "main" || !stResp.UpstreamGone {
+		t.Fatalf("expected default_branch=main and upstream_gone=true on /git/status, got %+v", stResp)
+	}
+	if stResp.AheadBase == nil || *stResp.AheadBase != 1 || stResp.BehindBase == nil || *stResp.BehindBase != 1 {
+		t.Fatalf("expected +1 -1 base divergence on /git/status, got %+v", stResp)
+	}
+}
