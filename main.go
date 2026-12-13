@@ -32,8 +32,12 @@ func main() {
 			os.Exit(runPairCommand(os.Args[2:]))
 		case "service":
 			os.Exit(runServiceCommand(os.Args[2:]))
+		case "notify":
+			os.Exit(runNotifyCommand(os.Args[2:]))
+		case "hooks":
+			os.Exit(runHooksCommand(os.Args[2:]))
 		case "version":
-			fmt.Printf("runnel-bridge %s (%s, %s/%s, built %s)\n", buildVersion, buildCommit, runtime.GOOS, runtime.GOARCH, buildDate)
+			fmt.Printf("runneld %s (%s, %s/%s, built %s)\n", buildVersion, buildCommit, runtime.GOOS, runtime.GOARCH, buildDate)
 			return
 		case "serve":
 			runServer(os.Args[2:])
@@ -48,18 +52,20 @@ func main() {
 }
 
 func printRootUsage() {
-	fmt.Println("runnel-bridge — companion bridge for Runnel iOS")
+	fmt.Println("runneld — companion daemon for Runnel iOS")
 	fmt.Println()
 	fmt.Println("Usage:")
-	fmt.Println("  runnel-bridge [flags]                   Start Runnel Bridge")
-	fmt.Println("  runnel-bridge init [flags]              Generate/save token and display pairing QR code")
-	fmt.Println("  runnel-bridge pair [flags]              Show saved pairing URI and QR code")
-	fmt.Println("  runnel-bridge service <action> [flags]  Manage background service (install|uninstall|start|stop|status)")
-	fmt.Println("  runnel-bridge version                   Print version information")
+	fmt.Println("  runneld [flags]                   Start runneld")
+	fmt.Println("  runneld init [flags]              Generate/save token and display pairing QR code")
+	fmt.Println("  runneld pair [flags]              Show saved pairing URI and QR code")
+	fmt.Println("  runneld service <action> [flags]  Manage background service (install|uninstall|start|stop|status)")
+	fmt.Println("  runneld notify [flags]            Send an agent or tmux bell notification to runneld")
+	fmt.Println("  runneld hooks <action> [flags]    Manage native agent hooks (status|install|uninstall)")
+	fmt.Println("  runneld version                   Print version information")
 }
 
 func runServer(args []string) {
-	fs := flag.NewFlagSet("runnel-bridge", flag.ExitOnError)
+	fs := flag.NewFlagSet("runneld", flag.ExitOnError)
 	fs.Usage = func() {
 		printRootUsage()
 		fmt.Println()
@@ -67,16 +73,16 @@ func runServer(args []string) {
 		fs.PrintDefaults()
 	}
 
-	defaultAddr := envOrDefault("BRIDGE_ADDR", ":7681")
-	defaultToken := os.Getenv("BRIDGE_TOKEN")
-	// Scrub BRIDGE_TOKEN from the process environment immediately so spawned
+	defaultAddr := envOrDefault("RUNNELD_ADDR", ":7681")
+	defaultToken := os.Getenv("RUNNELD_TOKEN")
+	// Scrub RUNNELD_TOKEN from the process environment immediately so spawned
 	// tmux sessions, shells, git hooks, and tailscale subprocesses never inherit it.
-	_ = os.Unsetenv("BRIDGE_TOKEN")
+	_ = os.Unsetenv("RUNNELD_TOKEN")
 	defaultSocket := os.Getenv("TMUX_SOCKET")
-	defaultFSRoots := os.Getenv("BRIDGE_FS_ROOTS")
+	defaultFSRoots := os.Getenv("RUNNELD_FS_ROOTS")
 
 	addr := fs.String("addr", defaultAddr, "HTTP listen address (e.g. :7681 or 127.0.0.1:7681)")
-	token := fs.String("token", "", "Bearer auth token (deprecated: prefer BRIDGE_TOKEN or --token-file)")
+	token := fs.String("token", "", "Bearer auth token (deprecated: prefer RUNNELD_TOKEN or --token-file)")
 	tokenFile := fs.String("token-file", "", "Path to a file containing the bearer auth token")
 	socket := fs.String("socket", defaultSocket, "Optional tmux socket name (-L)")
 	tlsCert := fs.String("tls-cert", "", "Path to TLS certificate file (enables HTTPS/WSS when paired with --tls-key)")
@@ -86,6 +92,7 @@ func runServer(args []string) {
 	allowQueryToken := fs.Bool("allow-query-token", false, "Allow legacy ?token= query parameter authentication")
 	trustProxy := fs.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from loopback reverse proxies for rate limiting")
 	disableFunnel := fs.Bool("disable-funnel", false, "Disallow exposing local ports publicly via Tailscale Funnel")
+	disableBellHook := fs.Bool("disable-bell-hook", false, "Disable automatic in-memory tmux alert-bell hook registration")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
@@ -109,14 +116,14 @@ func runServer(args []string) {
 		authToken = strings.TrimSpace(string(raw))
 	}
 	if *token != "" {
-		slog.Warn("--token CLI flag exposes the secret in process listings; prefer BRIDGE_TOKEN or --token-file")
+		slog.Warn("--token CLI flag exposes the secret in process listings; prefer RUNNELD_TOKEN or --token-file")
 		authToken = strings.TrimSpace(*token)
 	}
 	if authToken == "" {
 		if saved, path, err := readPersistedToken(); err == nil && saved != "" {
 			warnIfInsecureTokenFile(path)
 			authToken = saved
-			slog.Info("loaded persisted bridge token", "path", path)
+			slog.Info("loaded persisted token", "path", path)
 		}
 	}
 	if authToken == "" {
@@ -127,12 +134,12 @@ func runServer(args []string) {
 		}
 		authToken = generated
 		if isTerminalFile(os.Stderr) {
-			slog.Info("No BRIDGE_TOKEN or saved token found; generated ephemeral token (run `runnel-bridge init` to persist)", "token", authToken)
+			slog.Info("No RUNNELD_TOKEN or saved token found; generated ephemeral token (run `runneld init` to persist)", "token", authToken)
 		} else {
-			slog.Warn("No BRIDGE_TOKEN or saved token found; generated ephemeral token (omitted from non-TTY logs — run `runnel-bridge init` to persist a token)")
+			slog.Warn("No RUNNELD_TOKEN or saved token found; generated ephemeral token (omitted from non-TTY logs — run `runneld init` to persist a token)")
 		}
 	} else if len(authToken) < 24 {
-		slog.Warn("BRIDGE_TOKEN is shorter than 24 characters; consider using a stronger secret")
+		slog.Warn("RUNNELD_TOKEN is shorter than 24 characters; consider using a stronger secret")
 	}
 
 	useTLS := *tlsCert != "" && *tlsKey != ""
@@ -158,13 +165,18 @@ func runServer(args []string) {
 	}
 
 	srv := NewServer(tmux, authToken, ServerConfig{
-		FSRoots:         allowedRoots,
-		ReadOnly:        *readOnly,
-		AllowQueryToken: *allowQueryToken,
-		TrustProxy:      *trustProxy,
-		DisableFunnel:   *disableFunnel,
-		ListenPort:      parseListenPort(*addr),
+		FSRoots:             allowedRoots,
+		ReadOnly:            *readOnly,
+		AllowQueryToken:     *allowQueryToken,
+		TrustProxy:          *trustProxy,
+		DisableFunnel:       *disableFunnel,
+		DisableAutoBellHook: *disableBellHook,
+		ListenPort:          parseListenPort(*addr),
+		ListenAddr:          *addr,
+		TokenFile:           *tokenFile,
+		ExecPath:            resolveHookExecutable(nil, nil),
 	})
+	srv.ensureTmuxBellHookAsync()
 
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -182,7 +194,7 @@ func runServer(args []string) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("runnel-bridge listening", "version", buildVersion, "addr", *addr, "tls", useTLS, "read_only", *readOnly)
+		slog.Info("runneld listening", "version", buildVersion, "addr", *addr, "tls", useTLS, "read_only", *readOnly)
 		var err error
 		if useTLS {
 			err = httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -206,13 +218,16 @@ func runServer(args []string) {
 	case <-stop:
 	}
 
-	slog.Info("shutting down runnel-bridge...")
+	slog.Info("shutting down runneld...")
 	// Cancel rootCtx first so active hijacked WebSockets unwind, kill child PTYs,
 	// and restore tmux session status options before process exit.
 	rootCancel()
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if !*disableBellHook {
+		tmux.RemoveBellHook(shutdownCtx)
+	}
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("http server shutdown error", "err", err)
 	}

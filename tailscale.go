@@ -287,7 +287,7 @@ func (c *TailscaleClient) StartServe(ctx context.Context, req tailscaleServeStar
 		return "", errors.New("port must be between 1 and 65535")
 	}
 	if c.excludePorts[req.Port] {
-		return "", errors.New("cannot expose the bridge's own listen port via Tailscale Serve or Funnel")
+		return "", errors.New("cannot expose runneld's own listen port via Tailscale Serve or Funnel")
 	}
 	if req.Funnel && c.disableFunnel {
 		return "", errors.New("Tailscale Funnel is disabled by server configuration")

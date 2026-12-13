@@ -53,6 +53,10 @@ type GitStatusResponse struct {
 	Upstream      string          `json:"upstream,omitempty"`
 	Ahead         int             `json:"ahead,omitempty"`
 	Behind        int             `json:"behind,omitempty"`
+	DefaultBranch string          `json:"default_branch,omitempty"`
+	AheadBase     *int            `json:"ahead_base,omitempty"`
+	BehindBase    *int            `json:"behind_base,omitempty"`
+	UpstreamGone  bool            `json:"upstream_gone,omitempty"`
 	Staged        []GitFileStatus `json:"staged,omitempty"`
 	Unstaged      []GitFileStatus `json:"unstaged,omitempty"`
 	Untracked     []GitFileStatus `json:"untracked,omitempty"`
@@ -72,11 +76,18 @@ type GitBranch struct {
 	LastCommitTime    string `json:"last_commit_time,omitempty"`
 	LastCommitSubject string `json:"last_commit_subject,omitempty"`
 	Merged            bool   `json:"merged,omitempty"`
+	IsDefault         bool   `json:"is_default,omitempty"`
+	AheadBase         *int   `json:"ahead_base,omitempty"`
+	BehindBase        *int   `json:"behind_base,omitempty"`
+	AheadUpstream     *int   `json:"ahead_upstream,omitempty"`
+	BehindUpstream    *int   `json:"behind_upstream,omitempty"`
+	UpstreamGone      bool   `json:"upstream_gone,omitempty"`
 }
 
 type GitBranchesResponse struct {
-	Current  string      `json:"current"`
-	Branches []GitBranch `json:"branches"`
+	Current       string      `json:"current"`
+	DefaultBranch string      `json:"default_branch,omitempty"`
+	Branches      []GitBranch `json:"branches"`
 }
 
 type GitActionResponse struct {
@@ -155,15 +166,16 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Run git status (-z avoids C-quoting) and git log concurrently.
+	// Run git status (-z avoids C-quoting), git log, and default-branch lookup concurrently.
 	var (
 		statusOut, statusStderr string
 		statusErr               error
 		logOut                  string
 		logErr                  error
+		defaultName, baseRef    string
 		wg                      sync.WaitGroup
 	)
-	wg.Add(2)
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
 		statusOut, _, statusStderr, statusErr = runGitLimited(r.Context(), root, maxGitStatusBytes, "status", "--porcelain=v2", "--branch", "-uall", "-z")
@@ -171,6 +183,10 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer wg.Done()
 		logOut, _, logErr = runGitReadOnly(r.Context(), root, "log", "-n", "20", "--format=%h%x1f%s%x1f%cr%x1f%an")
+	}()
+	go func() {
+		defer wg.Done()
+		defaultName, baseRef = resolveDefaultBranch(r.Context(), root)
 	}()
 	wg.Wait()
 
@@ -180,6 +196,61 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := parseGitStatusPorcelainV2Z(root, statusOut)
+	if defaultName != "" {
+		resp.DefaultBranch = defaultName
+	}
+
+	// Enrich current branch with base-branch divergence and gone-upstream detection.
+	needBaseDiv := baseRef != "" && resp.Branch != "" && resp.Branch != "(detached)" && resp.Branch != defaultName
+	needUpstreamCheck := resp.Branch != "" && resp.Branch != "(detached)" && !statusHasBranchAB(statusOut)
+	if needBaseDiv || needUpstreamCheck {
+		var enrichWG sync.WaitGroup
+		if needBaseDiv {
+			enrichWG.Add(1)
+			go func() {
+				defer enrichWG.Done()
+				if ahead, behind, ok := gitRevListDivergence(r.Context(), root, baseRef, "HEAD"); ok {
+					resp.AheadBase = &ahead
+					resp.BehindBase = &behind
+				}
+			}()
+		}
+		if needUpstreamCheck {
+			enrichWG.Add(1)
+			go func() {
+				defer enrichWG.Done()
+				upOut, _, upErr := runGitReadOnly(
+					r.Context(),
+					root,
+					"for-each-ref",
+					"--format=%(upstream:short)%1f%(upstream:track)",
+					"refs/heads/"+resp.Branch,
+				)
+				if upErr != nil {
+					return
+				}
+				line := strings.TrimRight(upOut, "\r\n")
+				if line == "" {
+					return
+				}
+				parts := strings.SplitN(line, gitFieldSep, 2)
+				upstream := strings.TrimSpace(parts[0])
+				track := ""
+				if len(parts) == 2 {
+					track = parts[1]
+				}
+				if upstream != "" && resp.Upstream == "" {
+					resp.Upstream = upstream
+				}
+				_, _, gone := parseUpstreamTrack(upstream != "", track)
+				if gone {
+					resp.UpstreamGone = true
+				}
+			}()
+		}
+		enrichWG.Wait()
+	}
+
 	if logErr == nil {
 		for _, line := range splitNonEmptyLines(logOut) {
 			parts := strings.SplitN(line, gitFieldSep, 4)
@@ -650,6 +721,198 @@ func summarizeGitSyncOutput(isPush bool, raw string) (summary string, remoteURL 
 	return "Pulled latest changes", remoteURL
 }
 
+type gitFetchRequest struct {
+	Path  string `json:"path"`
+	Prune *bool  `json:"prune,omitempty"`
+}
+
+func (s *Server) handleGitFetch(w http.ResponseWriter, r *http.Request) {
+	req, ok := decodeJSONBody[gitFetchRequest](w, r, 16*1024, false)
+	if !ok {
+		return
+	}
+	root, err := s.resolveGitRoot(r.Context(), req.Path)
+	if err != nil {
+		writeGitLookupError(w, err)
+		return
+	}
+
+	prune := true
+	if req.Prune != nil {
+		prune = *req.Prune
+	}
+
+	args := []string{"fetch"}
+	if prune {
+		args = append(args, "--prune")
+	}
+
+	out, stderr, err := runGitWithTimeout(r.Context(), defaultGitNetTimeout, root, args...)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, gitErrMsg(stderr, err))
+		return
+	}
+	raw := strings.TrimSpace(out + "\n" + stderr)
+	writeJSON(w, http.StatusOK, GitActionResponse{
+		Output:  raw,
+		Summary: summarizeGitFetchOutput(raw),
+	})
+}
+
+func summarizeGitFetchOutput(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "Fetched · up to date"
+	}
+
+	updatedCount := 0
+	newCount := 0
+	prunedCount := 0
+	for _, line := range strings.Split(trimmed, "\n") {
+		l := strings.TrimSpace(line)
+		switch {
+		case strings.Contains(l, "[deleted]"):
+			prunedCount++
+		case strings.Contains(l, "[new branch]") || strings.Contains(l, "[new tag]"):
+			newCount++
+		case strings.Contains(l, " -> ") && (strings.Contains(l, "..") || strings.HasPrefix(l, "+ ")):
+			updatedCount++
+		}
+	}
+
+	parts := make([]string, 0, 3)
+	if updatedCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d updated", updatedCount))
+	}
+	if newCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d new", newCount))
+	}
+	if prunedCount > 0 {
+		parts = append(parts, fmt.Sprintf("%d pruned", prunedCount))
+	}
+	if len(parts) > 0 {
+		return "Fetched · " + strings.Join(parts, ", ")
+	}
+	return "Fetched latest refs"
+}
+
+func statusHasBranchAB(raw string) bool {
+	for _, tok := range strings.Split(raw, "\x00") {
+		if strings.HasPrefix(tok, "# branch.ab ") {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveDefaultBranch returns the display name of the repository's default branch
+// (e.g. "main" or "master") and the git ref to compare divergence against (preferring
+// the remote-tracking ref when available so divergence reflects the latest fetched base).
+func resolveDefaultBranch(ctx context.Context, root string) (displayName string, baseRef string) {
+	if out, _, err := runGitReadOnly(ctx, root, "symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"); err == nil {
+		ref := strings.TrimSpace(out)
+		if strings.HasPrefix(ref, "refs/remotes/origin/") {
+			name := strings.TrimPrefix(ref, "refs/remotes/origin/")
+			if name != "" {
+				if _, _, verifyErr := runGitReadOnly(ctx, root, "rev-parse", "--verify", "--quiet", ref); verifyErr == nil {
+					return name, ref
+				}
+				localRef := "refs/heads/" + name
+				if _, _, verifyErr := runGitReadOnly(ctx, root, "rev-parse", "--verify", "--quiet", localRef); verifyErr == nil {
+					return name, localRef
+				}
+			}
+		}
+	}
+
+	// Fallback: inspect common default branch refs in one git call.
+	out, _, err := runGitReadOnly(
+		ctx,
+		root,
+		"for-each-ref",
+		"--format=%(refname)",
+		"refs/remotes/origin/main",
+		"refs/remotes/origin/master",
+		"refs/heads/main",
+		"refs/heads/master",
+	)
+	if err != nil {
+		return "", ""
+	}
+	present := make(map[string]bool)
+	for _, line := range splitNonEmptyLines(out) {
+		present[strings.TrimSpace(line)] = true
+	}
+	for _, cand := range []string{"main", "master"} {
+		remoteRef := "refs/remotes/origin/" + cand
+		localRef := "refs/heads/" + cand
+		if present[remoteRef] {
+			return cand, remoteRef
+		}
+		if present[localRef] {
+			return cand, localRef
+		}
+	}
+	return "", ""
+}
+
+func parseUpstreamTrack(hasUpstream bool, rawTrack string) (ahead *int, behind *int, gone bool) {
+	if !hasUpstream {
+		return nil, nil, false
+	}
+	trimmed := strings.TrimSpace(rawTrack)
+	trimmed = strings.TrimPrefix(trimmed, "[")
+	trimmed = strings.TrimSuffix(trimmed, "]")
+	trimmed = strings.TrimSpace(trimmed)
+
+	a := 0
+	b := 0
+	if trimmed != "" {
+		for _, part := range strings.Split(trimmed, ",") {
+			p := strings.TrimSpace(part)
+			switch {
+			case p == "gone":
+				gone = true
+			case strings.HasPrefix(p, "ahead "):
+				if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(p, "ahead "))); err == nil && n >= 0 {
+					a = n
+				}
+			case strings.HasPrefix(p, "behind "):
+				if n, err := strconv.Atoi(strings.TrimSpace(strings.TrimPrefix(p, "behind "))); err == nil && n >= 0 {
+					b = n
+				}
+			}
+		}
+	}
+	if gone {
+		return nil, nil, true
+	}
+	return &a, &b, false
+}
+
+// gitRevListDivergence computes commits ahead of and behind baseRef for targetRef.
+func gitRevListDivergence(ctx context.Context, root, baseRef, targetRef string) (ahead int, behind int, ok bool) {
+	out, _, err := runGitReadOnly(ctx, root, "rev-list", "--left-right", "--count", baseRef+"..."+targetRef)
+	if err != nil {
+		return 0, 0, false
+	}
+	fields := strings.Fields(strings.TrimSpace(out))
+	if len(fields) != 2 {
+		return 0, 0, false
+	}
+	behindVal, err1 := strconv.Atoi(fields[0])
+	aheadVal, err2 := strconv.Atoi(fields[1])
+	if err1 != nil || err2 != nil {
+		return 0, 0, false
+	}
+	return aheadVal, behindVal, true
+}
+
+const (
+	maxBranchDivergenceCount   = 100
+	branchDivergenceMaxWorkers = 6
+)
+
 func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	root, err := s.resolveGitRoot(r.Context(), r.URL.Query().Get("path"))
 	if err != nil {
@@ -660,8 +923,7 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	var (
 		branchOut, branchStderr string
 		branchErr               error
-		mergedOut               string
-		mergedErr               error
+		defaultName, baseRef    string
 		wg                      sync.WaitGroup
 	)
 	wg.Add(2)
@@ -672,12 +934,12 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 			root,
 			"branch",
 			"--sort=-committerdate",
-			"--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(committerdate:relative)%1f%(contents:subject)",
+			"--format=%(HEAD)%1f%(refname:short)%1f%(upstream:short)%1f%(committerdate:relative)%1f%(contents:subject)%1f%(upstream:track)",
 		)
 	}()
 	go func() {
 		defer wg.Done()
-		mergedOut, _, mergedErr = runGitReadOnly(r.Context(), root, "branch", "--merged", "HEAD", "--format=%(refname:short)")
+		defaultName, baseRef = resolveDefaultBranch(r.Context(), root)
 	}()
 	wg.Wait()
 
@@ -686,6 +948,11 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	mergedTarget := baseRef
+	if mergedTarget == "" {
+		mergedTarget = "HEAD"
+	}
+	mergedOut, _, mergedErr := runGitReadOnly(r.Context(), root, "branch", "--merged", mergedTarget, "--format=%(refname:short)")
 	mergedSet := make(map[string]bool)
 	if mergedErr == nil {
 		for _, line := range splitNonEmptyLines(mergedOut) {
@@ -697,7 +964,7 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 	var currentBranch *GitBranch
 	current := ""
 	for _, line := range splitNonEmptyLines(branchOut) {
-		parts := strings.SplitN(line, gitFieldSep, 5)
+		parts := strings.SplitN(line, gitFieldSep, 6)
 		if len(parts) < 2 {
 			continue
 		}
@@ -715,13 +982,24 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 		if len(parts) >= 5 {
 			lastCommitSubject = parts[4]
 		}
+		track := ""
+		if len(parts) >= 6 {
+			track = parts[5]
+		}
+
+		isDef := defaultName != "" && name == defaultName
+		aheadUp, behindUp, gone := parseUpstreamTrack(upstream != "", track)
 		entry := GitBranch{
 			Name:              name,
 			Current:           isCurrent,
 			Upstream:          upstream,
 			LastCommitTime:    lastCommitTime,
 			LastCommitSubject: lastCommitSubject,
-			Merged:            !isCurrent && mergedSet[name],
+			Merged:            !isCurrent && !isDef && mergedSet[name],
+			IsDefault:         isDef,
+			AheadUpstream:     aheadUp,
+			BehindUpstream:    behindUp,
+			UpstreamGone:      gone,
 		}
 		if isCurrent {
 			current = name
@@ -735,9 +1013,55 @@ func (s *Server) handleGitBranches(w http.ResponseWriter, r *http.Request) {
 		branches = append([]GitBranch{*currentBranch}, branches...)
 	}
 
+	// Compute ahead/behind vs the default base ref for non-default branches with bounded concurrency.
+	if baseRef != "" && len(branches) > 0 {
+		type divJob struct {
+			idx  int
+			name string
+		}
+		jobs := make([]divJob, 0, len(branches))
+		for i := range branches {
+			if branches[i].IsDefault {
+				continue
+			}
+			jobs = append(jobs, divJob{idx: i, name: branches[i].Name})
+			if len(jobs) >= maxBranchDivergenceCount {
+				break
+			}
+		}
+		if len(jobs) > 0 {
+			workers := branchDivergenceMaxWorkers
+			if len(jobs) < workers {
+				workers = len(jobs)
+			}
+			jobCh := make(chan divJob, len(jobs))
+			for _, j := range jobs {
+				jobCh <- j
+			}
+			close(jobCh)
+
+			var divWG sync.WaitGroup
+			for wIdx := 0; wIdx < workers; wIdx++ {
+				divWG.Add(1)
+				go func() {
+					defer divWG.Done()
+					for job := range jobCh {
+						if ahead, behind, ok := gitRevListDivergence(r.Context(), root, baseRef, "refs/heads/"+job.name); ok {
+							a, b := ahead, behind
+							branches[job.idx].AheadBase = &a
+							branches[job.idx].BehindBase = &b
+						}
+					}
+				}()
+			}
+			divWG.Wait()
+		}
+	}
+
 	writeJSON(w, http.StatusOK, GitBranchesResponse{
-		Current:  current,
-		Branches: branches,
+		Current:       current,
+		DefaultBranch: defaultName,
+		Branches:      branches,
 	})
 }
 

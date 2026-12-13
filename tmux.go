@@ -25,13 +25,16 @@ var (
 	validSessionNameRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 	validSessionIDRe   = regexp.MustCompile(`^\$[0-9]+$`)
 	validWindowIDRe    = regexp.MustCompile(`^@[0-9]+$`)
+	validPaneIDRe      = regexp.MustCompile(`^%[0-9]+$`)
 )
 
 const (
 	defaultTmuxCmdTimeout     = 10 * time.Second
 	defaultTmuxMaxOutputBytes = 256 * 1024
 	scrollbackMaxOutputBytes  = 4 * 1024 * 1024
-	tmuxFieldSep              = "\x1f"
+	// Use a printable ASCII delimiter so tmux never sanitizes it in non-UTF-8
+	// locales (e.g. launchd/systemd where tmux 3.8 turns 0x1f into '_').
+	tmuxFieldSep = "<<RUNNELD_SEP>>"
 )
 
 func isValidSessionName(name string) bool {
@@ -58,22 +61,25 @@ func isValidWindowName(name string) bool {
 
 // Session represents a tmux session.
 type Session struct {
-	Name     string `json:"name"`
-	Windows  int    `json:"windows"`
-	Attached int    `json:"attached"`
-	Created  int64  `json:"created"`
-	Activity int64  `json:"activity"`
-	Dir      string `json:"dir,omitempty"`
+	Name                 string `json:"name"`
+	Windows              int    `json:"windows"`
+	Attached             int    `json:"attached"`
+	Created              int64  `json:"created"`
+	Activity             int64  `json:"activity"`
+	Dir                  string `json:"dir,omitempty"`
+	UnreadNotifications  int    `json:"unread_notifications,omitempty"`
+	HighestAttentionKind string `json:"highest_attention_kind,omitempty"`
 }
 
 // Window represents a tmux window inside a session.
 type Window struct {
-	ID     string `json:"id"`
-	Index  int    `json:"index"`
-	Name   string `json:"name"`
-	Active bool   `json:"active"`
-	Panes  int    `json:"panes"`
-	Zoomed bool   `json:"zoomed"`
+	ID           string `json:"id"`
+	Index        int    `json:"index"`
+	Name         string `json:"name"`
+	Active       bool   `json:"active"`
+	Panes        int    `json:"panes"`
+	Zoomed       bool   `json:"zoomed"`
+	ActivePaneID string `json:"active_pane_id,omitempty"`
 }
 
 // SessionSnapshot captures session metadata and windows from a single tmux invocation.
@@ -98,10 +104,16 @@ func NewTmuxClient(socketName string) *TmuxClient {
 }
 
 func (c *TmuxClient) baseArgs(args ...string) []string {
-	if c.SocketName != "" {
-		return append([]string{"-L", c.SocketName}, args...)
+	prefix := make([]string, 0, 3)
+	if len(args) == 0 || args[0] != "-V" {
+		// Force UTF-8 output regardless of launchd/systemd C locale so Unicode
+		// window titles and directories are preserved intact.
+		prefix = append(prefix, "-u")
 	}
-	return args
+	if c.SocketName != "" {
+		prefix = append(prefix, "-L", c.SocketName)
+	}
+	return append(prefix, args...)
 }
 
 // CheckAvailable reports whether the tmux binary is installed and returns its version string.
@@ -434,7 +446,7 @@ func (c *TmuxClient) getSessionSnapshotIfChanged(ctx context.Context, sessionRef
 	if err != nil {
 		return SessionSnapshot{}, "", false, err
 	}
-	const format = "#{session_name}" + tmuxFieldSep + "#{@default_dir}" + tmuxFieldSep + "#{window_id}" + tmuxFieldSep + "#{window_index}" + tmuxFieldSep + "#{window_active}" + tmuxFieldSep + "#{window_panes}" + tmuxFieldSep + "#{window_zoomed_flag}" + tmuxFieldSep + "#{window_name}"
+	const format = "#{session_name}" + tmuxFieldSep + "#{@default_dir}" + tmuxFieldSep + "#{window_id}" + tmuxFieldSep + "#{window_index}" + tmuxFieldSep + "#{window_active}" + tmuxFieldSep + "#{window_panes}" + tmuxFieldSep + "#{window_zoomed_flag}" + tmuxFieldSep + "#{pane_id}" + tmuxFieldSep + "#{window_name}"
 	out, stderr, err := c.run(ctx, "list-windows", "-t", target, "-F", format)
 	if err != nil {
 		if isNoServerError(stderr) || isNotFoundError(stderr) {
@@ -450,8 +462,8 @@ func (c *TmuxClient) getSessionSnapshotIfChanged(ctx context.Context, sessionRef
 		Windows: make([]Window, 0),
 	}
 	for _, line := range splitNonEmptyLines(out) {
-		parts := strings.SplitN(line, tmuxFieldSep, 8)
-		if len(parts) != 8 {
+		parts := strings.SplitN(line, tmuxFieldSep, 9)
+		if len(parts) != 9 {
 			continue
 		}
 		if snap.Name == "" {
@@ -464,12 +476,13 @@ func (c *TmuxClient) getSessionSnapshotIfChanged(ctx context.Context, sessionRef
 			panes = 1
 		}
 		snap.Windows = append(snap.Windows, Window{
-			ID:     parts[2],
-			Index:  idx,
-			Active: parts[4] == "1",
-			Panes:  panes,
-			Zoomed: parts[6] == "1",
-			Name:   parts[7],
+			ID:           parts[2],
+			Index:        idx,
+			Active:       parts[4] == "1",
+			Panes:        panes,
+			Zoomed:       parts[6] == "1",
+			ActivePaneID: strings.TrimSpace(parts[7]),
+			Name:         parts[8],
 		})
 	}
 	return snap, out, true, nil
@@ -498,6 +511,44 @@ func (c *TmuxClient) verifyWindowInSession(ctx context.Context, sessionRef, wind
 		}
 	}
 	return errors.New("window not found in session")
+}
+
+// verifyPaneInSession ensures that a global tmux pane ID ("%N") belongs to sessionRef
+// so attached clients cannot target panes in unrelated tmux sessions.
+func (c *TmuxClient) verifyPaneInSession(ctx context.Context, sessionRef, paneID string) error {
+	if !validPaneIDRe.MatchString(paneID) {
+		return ErrInvalidName
+	}
+	target, err := sessionTarget(sessionRef)
+	if err != nil {
+		return err
+	}
+	out, stderr, err := c.run(ctx, "list-panes", "-s", "-t", target, "-F", "#{pane_id}")
+	if err != nil {
+		if isNoServerError(stderr) || isNotFoundError(stderr) {
+			return ErrSessionNotFound
+		}
+		return fmt.Errorf("tmux list-panes: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	for _, line := range splitNonEmptyLines(out) {
+		if strings.TrimSpace(line) == paneID {
+			return nil
+		}
+	}
+	return errors.New("pane not found in session")
+}
+
+// SelectPane focuses a specific pane ("%N") within sessionRef (unzooming another pane if needed).
+func (c *TmuxClient) SelectPane(ctx context.Context, sessionRef, paneID string) error {
+	paneID = strings.TrimSpace(paneID)
+	if err := c.verifyPaneInSession(ctx, sessionRef, paneID); err != nil {
+		return err
+	}
+	_, stderr, err := c.run(ctx, "select-pane", "-t", paneID)
+	if err != nil {
+		return fmt.Errorf("tmux select-pane: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	return nil
 }
 
 // ListWindows returns all windows in the given session (name or "$id") ordered by tmux index.

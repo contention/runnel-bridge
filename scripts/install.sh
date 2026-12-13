@@ -1,16 +1,16 @@
 #!/bin/sh
-# Installer for Runnel Bridge (Linux & macOS)
+# Installer for runneld (Linux & macOS)
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/contention/runnel-bridge/main/scripts/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/contention/runneld/main/scripts/install.sh | sh
 #
 # Optional env vars:
-#   RUNNEL_BRIDGE_VERSION  Release tag (e.g. v0.1.0), defaults to latest release
-#   RUNNEL_BRIDGE_DIR      Install directory (default: ~/.local/bin or /usr/local/bin if root)
+#   RUNNELD_VERSION  Release tag (e.g. v0.1.0), defaults to latest release
+#   RUNNELD_DIR      Install directory (default: ~/.local/bin or /usr/local/bin if root)
 
 set -eu
 
-REPO="contention/runnel-bridge"
-BIN_NAME="runnel-bridge"
+REPO="contention/runneld"
+BIN_NAME="runneld"
 
 info()  { printf '%s\n' "$*"; }
 warn()  { printf 'Warning: %s\n' "$*" >&2; }
@@ -50,7 +50,7 @@ verify_sha256() {
 validate_version() {
     case "$1" in
         ''|*[!a-zA-Z0-9._+-]*|*..*|/*)
-            error "Invalid RUNNEL_BRIDGE_VERSION: $1"
+            error "Invalid RUNNELD_VERSION: $1"
             ;;
     esac
 }
@@ -63,14 +63,10 @@ install_from_source() {
     if ! command -v git >/dev/null 2>&1; then
         error "git is required to build from source."
     fi
-    info "Building runnel-bridge from source..."
+    info "Building runneld from source..."
     src_dir="$TMP_DIR/src"
     git clone --depth 1 "https://github.com/${REPO}.git" "$src_dir"
-    build_dir="$src_dir"
-    if [ -f "$src_dir/bridge/go.mod" ]; then
-        build_dir="$src_dir/bridge"
-    fi
-    (cd "$build_dir" && CGO_ENABLED=0 go build -o "$TMP_DIR/$BIN_NAME" .)
+    (cd "$src_dir" && CGO_ENABLED=0 go build -o "$TMP_DIR/$BIN_NAME" .)
     mkdir -p "$install_dir"
     install -m 0755 "$TMP_DIR/$BIN_NAME" "$install_dir/$BIN_NAME"
 }
@@ -78,8 +74,8 @@ install_from_source() {
 OS="$(detect_os)"
 ARCH="$(detect_arch)"
 
-if [ -n "${RUNNEL_BRIDGE_DIR:-}" ]; then
-    INSTALL_DIR="$RUNNEL_BRIDGE_DIR"
+if [ -n "${RUNNELD_DIR:-}" ]; then
+    INSTALL_DIR="$RUNNELD_DIR"
 elif [ "$(id -u)" = "0" ]; then
     INSTALL_DIR="/usr/local/bin"
 else
@@ -93,7 +89,7 @@ if ! command -v curl >/dev/null 2>&1; then
     error "curl is required."
 fi
 
-VERSION="${RUNNEL_BRIDGE_VERSION:-}"
+VERSION="${RUNNELD_VERSION:-}"
 if [ -z "$VERSION" ]; then
     VERSION="$(curl -fsSL "https://api.github.com/repos/${REPO}/releases/latest" 2>/dev/null \
         | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p' | head -n 1 || true)"

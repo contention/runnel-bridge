@@ -479,7 +479,7 @@ func (s *Server) handleWriteFile(w http.ResponseWriter, r *http.Request) {
 	}
 
 	dir := filepath.Dir(cleanPath)
-	tmpFile, err := os.CreateTemp(dir, ".runnel-bridge-save-*")
+	tmpFile, err := os.CreateTemp(dir, ".runneld-save-*")
 	if err != nil {
 		writeFSError(w, err)
 		return

@@ -18,12 +18,12 @@ import (
 	"github.com/coder/websocket"
 )
 
-func TestBridgeEndToEnd(t *testing.T) {
+func TestRunneldEndToEnd(t *testing.T) {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		t.Skip("tmux not installed")
 	}
 
-	socket := fmt.Sprintf("runnel-bridge-test-%d", time.Now().UnixNano())
+	socket := fmt.Sprintf("runneld-test-%d", time.Now().UnixNano())
 	tmux := NewTmuxClient(socket)
 	t.Cleanup(func() {
 		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
@@ -211,10 +211,10 @@ func TestBridgeEndToEnd(t *testing.T) {
 	sendJSON(t, ctx, conn, map[string]any{"type": "resize", "cols": 100, "rows": 30})
 
 	// Send a command over binary frame and confirm output comes back.
-	if err := conn.Write(ctx, websocket.MessageBinary, []byte("seq 1 60; echo BRIDGE_E2E_OK\r")); err != nil {
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("seq 1 60; echo RUNNELD_E2E_OK\r")); err != nil {
 		t.Fatalf("failed to write terminal input: %v", err)
 	}
-	waitOutputContaining(t, binCh, "BRIDGE_E2E_OK")
+	waitOutputContaining(t, binCh, "RUNNELD_E2E_OK")
 
 	// Verify status bar is hidden while attached.
 	if val, isLocal, err := tmux.SessionStatusOption(ctx, "dev"); err != nil || !isLocal || val != "off" {
@@ -225,7 +225,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 	sendJSON(t, ctx, conn, map[string]any{"type": "get_scrollback", "lines": 500})
 	select {
 	case snap := <-scrollbackCh:
-		if snap.Alternate || snap.HistoryLines == 0 || !strings.Contains(snap.Data, "BRIDGE_E2E_OK") {
+		if snap.Alternate || snap.HistoryLines == 0 || !strings.Contains(snap.Data, "RUNNELD_E2E_OK") {
 			t.Fatalf("unexpected scrollback snapshot: alt=%v hist=%d len=%d", snap.Alternate, snap.HistoryLines, len(snap.Data))
 		}
 	case <-time.After(5 * time.Second):
@@ -408,7 +408,7 @@ func TestWindowPanesZoomAndReorder(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 
-	socket := fmt.Sprintf("runnel-bridge-reorder-%d", time.Now().UnixNano())
+	socket := fmt.Sprintf("runneld-reorder-%d", time.Now().UnixNano())
 	tmux := NewTmuxClient(socket)
 	t.Cleanup(func() {
 		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
@@ -528,7 +528,7 @@ func TestCrossSessionWindowIsolationAndReadOnlyWS(t *testing.T) {
 		t.Skip("tmux not installed")
 	}
 
-	socket := fmt.Sprintf("runnel-bridge-iso-%d", time.Now().UnixNano())
+	socket := fmt.Sprintf("runneld-iso-%d", time.Now().UnixNano())
 	tmux := NewTmuxClient(socket)
 	t.Cleanup(func() {
 		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
@@ -566,7 +566,7 @@ func TestCrossSessionWindowIsolationAndReadOnlyWS(t *testing.T) {
 		t.Fatalf("expected beta window to remain intact, got %+v (err=%v)", afterBeta, err)
 	}
 
-	// 2. Read-only bridge rejects mutating WebSocket control frames while allowing ping/windows.
+	// 2. Read-only server rejects mutating WebSocket control frames while allowing ping/windows.
 	const token = "readonly-ws-test-token-1234567890"
 	roSrv := NewServer(tmux, token, ServerConfig{ReadOnly: true})
 	ts := httptest.NewServer(roSrv.Handler())

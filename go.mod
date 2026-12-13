@@ -1,4 +1,4 @@
-module github.com/contention/runnel-bridge
+module github.com/contention/runneld
 
 go 1.26
 
