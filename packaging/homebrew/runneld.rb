@@ -4,6 +4,7 @@ class Runneld < Formula
   desc "Lightweight Go daemon for Runnel iOS (macOS & Linux)"
   homepage "https://github.com/contention/runneld"
   version "0.1.0"
+  license "MIT"
 
   depends_on "tmux"
 

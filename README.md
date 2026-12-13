@@ -114,3 +114,7 @@ All routes except `GET /health` require `Authorization: Bearer <token>` (failed 
   ```bash
   make test && runneld notify --kind done --title "Tests passed" || runneld notify --kind error --title "Tests failed"
   ```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

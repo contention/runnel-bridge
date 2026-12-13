@@ -31,6 +31,7 @@ archives:
     name_template: >-
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     files:
+      - LICENSE
       - README.md
       - packaging/systemd/runneld.service
       - packaging/launchd/com.contention.runneld.plist
@@ -45,6 +46,7 @@ nfpms:
     homepage: https://github.com/contention/runneld
     maintainer: contention
     description: Companion HTTP/WebSocket daemon for Runnel iOS
+    license: MIT
     formats:
       - deb
       - rpm
@@ -68,6 +70,7 @@ brews:
     directory: Formula
     homepage: https://github.com/contention/runneld
     description: Lightweight Go daemon for Runnel iOS (macOS & Linux)
+    license: MIT
     dependencies:
       - name: tmux
     install: |
