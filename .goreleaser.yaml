@@ -1,6 +1,6 @@
 version: 2
 
-project_name: runnel-bridge
+project_name: runneld
 
 before:
   hooks:
@@ -8,9 +8,9 @@ before:
     - go test -race ./...
 
 builds:
-  - id: runnel-bridge
+  - id: runneld
     main: .
-    binary: runnel-bridge
+    binary: runneld
     env:
       - CGO_ENABLED=0
     goos:
@@ -32,19 +32,19 @@ archives:
       {{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}
     files:
       - README.md
-      - packaging/systemd/runnel-bridge.service
-      - packaging/launchd/com.contention.runnel-bridge.plist
+      - packaging/systemd/runneld.service
+      - packaging/launchd/com.contention.runneld.plist
 
 checksum:
   name_template: "checksums.txt"
 
 nfpms:
-  - id: runnel-bridge-linux
-    package_name: runnel-bridge
+  - id: runneld-linux
+    package_name: runneld
     vendor: contention
-    homepage: https://github.com/contention/runnel-bridge
+    homepage: https://github.com/contention/runneld
     maintainer: contention
-    description: Companion HTTP/WebSocket bridge for Runnel iOS
+    description: Companion HTTP/WebSocket daemon for Runnel iOS
     formats:
       - deb
       - rpm
@@ -53,11 +53,11 @@ nfpms:
       - tmux
       - git
     contents:
-      - src: packaging/systemd/runnel-bridge-pkg.service
-        dst: /usr/lib/systemd/user/runnel-bridge.service
+      - src: packaging/systemd/runneld-pkg.service
+        dst: /usr/lib/systemd/user/runneld.service
 
 brews:
-  - name: runnel-bridge
+  - name: runneld
     repository:
       owner: contention
       name: homebrew-tap
@@ -66,29 +66,29 @@ brews:
       name: github-actions[bot]
       email: 41898282+github-actions[bot]@users.noreply.github.com
     directory: Formula
-    homepage: https://github.com/contention/runnel-bridge
-    description: Lightweight Go companion bridge for Runnel iOS (macOS & Linux)
+    homepage: https://github.com/contention/runneld
+    description: Lightweight Go daemon for Runnel iOS (macOS & Linux)
     dependencies:
       - name: tmux
     install: |
-      bin.install "runnel-bridge"
+      bin.install "runneld"
     service: |
-      run [opt_bin/"runnel-bridge", "--addr", ":7681"]
+      run [opt_bin/"runneld", "--addr", ":7681"]
       keep_alive true
       environment_variables PATH: "#{HOMEBREW_PREFIX}/bin:/usr/local/bin:/usr/bin:/bin"
-      log_path var/"log/runnel-bridge.log"
-      error_log_path var/"log/runnel-bridge.log"
+      log_path var/"log/runneld.log"
+      error_log_path var/"log/runneld.log"
     caveats: |
       Initialize your persistent token and view the pairing QR code:
-        runnel-bridge init
+        runneld init
 
       Then start the background service:
-        brew services start runnel-bridge
+        brew services start runneld
 
       View the pairing QR code and token anytime with:
-        runnel-bridge pair
+        runneld pair
     test: |
-      assert_match "runnel-bridge", shell_output("#{bin}/runnel-bridge version")
+      assert_match "runneld", shell_output("#{bin}/runneld version")
 
 changelog:
   sort: asc

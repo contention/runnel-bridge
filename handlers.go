@@ -266,7 +266,7 @@ func (s *Server) releaseHiddenStatus(sessionID string) {
 func (s *Server) requireWritable(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if s.cfg.ReadOnly {
-			writeJSONError(w, http.StatusForbidden, "bridge is running in read-only mode")
+			writeJSONError(w, http.StatusForbidden, "runneld is running in read-only mode")
 			return
 		}
 		next(w, r)

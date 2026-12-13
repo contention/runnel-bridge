@@ -754,13 +754,13 @@ func TestUnitReadOnlyFSRootOnSessionsAndCleanEnv(t *testing.T) {
 		t.Fatalf("expected 403 updating session with dir outside --fs-root, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// 3. cleanSubprocessEnv strips BRIDGE_TOKEN while preserving extra vars.
-	t.Setenv("BRIDGE_TOKEN", "super-secret-value")
+	// 3. cleanSubprocessEnv strips RUNNELD_TOKEN while preserving extra vars.
+	t.Setenv("RUNNELD_TOKEN", "super-secret-value")
 	env := cleanSubprocessEnv("EXTRA_KEY=1")
 	foundExtra := false
 	for _, kv := range env {
-		if strings.HasPrefix(kv, "BRIDGE_TOKEN=") {
-			t.Fatalf("cleanSubprocessEnv leaked BRIDGE_TOKEN")
+		if strings.HasPrefix(kv, "RUNNELD_TOKEN=") {
+			t.Fatalf("cleanSubprocessEnv leaked RUNNELD_TOKEN")
 		}
 		if kv == "EXTRA_KEY=1" {
 			foundExtra = true

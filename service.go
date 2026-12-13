@@ -17,23 +17,23 @@ import (
 )
 
 const (
-	launchAgentLabel = "com.contention.runnel-bridge"
-	systemdUnitName  = "runnel-bridge.service"
+	launchAgentLabel = "com.contention.runneld"
+	systemdUnitName  = "runneld.service"
 )
 
-func bridgeConfigDir() (string, error) {
+func runneldConfigDir() (string, error) {
 	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
-		return filepath.Join(xdg, "runnel-bridge"), nil
+		return filepath.Join(xdg, "runneld"), nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(home, ".config", "runnel-bridge"), nil
+	return filepath.Join(home, ".config", "runneld"), nil
 }
 
 func defaultTokenPath() (string, error) {
-	dir, err := bridgeConfigDir()
+	dir, err := runneldConfigDir()
 	if err != nil {
 		return "", err
 	}
@@ -53,7 +53,7 @@ func readPersistedToken() (string, string, error) {
 }
 
 func ensurePersistedToken(override string, rotate bool) (token string, path string, created bool, err error) {
-	dir, err := bridgeConfigDir()
+	dir, err := runneldConfigDir()
 	if err != nil {
 		return "", "", false, err
 	}
@@ -232,7 +232,7 @@ func printPairingBlock(host, token, tokenPath string, showQR bool) {
 
 func runInitCommand(args []string) int {
 	fs := flag.NewFlagSet("init", flag.ContinueOnError)
-	addr := fs.String("addr", envOrDefault("BRIDGE_ADDR", ":7681"), "HTTP listen address")
+	addr := fs.String("addr", envOrDefault("RUNNELD_ADDR", ":7681"), "HTTP listen address")
 	hostOverride := fs.String("host", "", "Override advertised host:port for pairing QR/URI")
 	rotate := fs.Bool("rotate", false, "Generate a fresh token even if one already exists")
 	noQR := fs.Bool("no-qr", false, "Do not print the terminal QR code")
@@ -245,16 +245,16 @@ func runInitCommand(args []string) int {
 		return 2
 	}
 
-	token, tokenPath, created, err := ensurePersistedToken(os.Getenv("BRIDGE_TOKEN"), *rotate)
+	token, tokenPath, created, err := ensurePersistedToken(os.Getenv("RUNNELD_TOKEN"), *rotate)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to save token: %v\n", err)
 		return 1
 	}
 
 	if created {
-		fmt.Printf("✓ Saved new bridge token to %s (0600)\n", tokenPath)
+		fmt.Printf("✓ Saved new token to %s (0600)\n", tokenPath)
 	} else {
-		fmt.Printf("✓ Using existing bridge token at %s\n", tokenPath)
+		fmt.Printf("✓ Using existing token at %s\n", tokenPath)
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -292,18 +292,18 @@ func runInitCommand(args []string) int {
 
 	fmt.Println("Next steps:")
 	if runtime.GOOS == "darwin" {
-		fmt.Println("  • Start as background service:  runnel-bridge service install")
-		fmt.Println("    (or if installed via Homebrew: brew services start runnel-bridge)")
+		fmt.Println("  • Start as background service:  runneld service install")
+		fmt.Println("    (or if installed via Homebrew: brew services start runneld)")
 	} else {
-		fmt.Println("  • Start as systemd service:     runnel-bridge service install")
+		fmt.Println("  • Start as systemd service:     runneld service install")
 	}
-	fmt.Println("  • Or run in the foreground:     runnel-bridge")
+	fmt.Println("  • Or run in the foreground:     runneld")
 	return 0
 }
 
 func runPairCommand(args []string) int {
 	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
-	addr := fs.String("addr", envOrDefault("BRIDGE_ADDR", ":7681"), "HTTP listen address")
+	addr := fs.String("addr", envOrDefault("RUNNELD_ADDR", ":7681"), "HTTP listen address")
 	hostOverride := fs.String("host", "", "Override advertised host:port")
 	noQR := fs.Bool("no-qr", false, "Print pairing URI without QR code")
 	if err := fs.Parse(args); err != nil {
@@ -314,13 +314,13 @@ func runPairCommand(args []string) int {
 		return 2
 	}
 
-	token := strings.TrimSpace(os.Getenv("BRIDGE_TOKEN"))
+	token := strings.TrimSpace(os.Getenv("RUNNELD_TOKEN"))
 	tokenPath := ""
 	if token == "" {
 		var err error
 		token, tokenPath, err = readPersistedToken()
 		if err != nil || token == "" {
-			fmt.Fprintln(os.Stderr, "No saved token found. Run `runnel-bridge init` first.")
+			fmt.Fprintln(os.Stderr, "No saved token found. Run `runneld init` first.")
 			return 1
 		}
 	}
@@ -406,7 +406,7 @@ func renderSystemdUnit(spec serviceSpec) string {
 	execStart := strings.Join(quoted, " ")
 
 	return fmt.Sprintf(`[Unit]
-Description=Runnel Bridge companion server for Runnel iOS
+Description=runneld daemon for Runnel iOS
 After=network-online.target
 Wants=network-online.target
 
@@ -490,21 +490,21 @@ func runServiceCommand(args []string) int {
 }
 
 func printServiceUsage() {
-	fmt.Println("Usage: runnel-bridge service <install|uninstall|start|stop|status> [flags]")
+	fmt.Println("Usage: runneld service <install|uninstall|start|stop|status> [flags]")
 	fmt.Println()
 	fmt.Println("Flags for install:")
 	fmt.Println("  --addr <addr>        Listen address (default :7681)")
 	fmt.Println("  --socket <name>      Optional tmux socket name (-L)")
 	fmt.Println("  --fs-root <roots>    Optional comma-separated allowed roots")
-	fmt.Println("  --read-only          Run bridge in read-only mode")
+	fmt.Println("  --read-only          Run runneld in read-only mode")
 }
 
 func serviceInstall(args []string) int {
 	fs := flag.NewFlagSet("service install", flag.ContinueOnError)
-	addr := fs.String("addr", envOrDefault("BRIDGE_ADDR", ":7681"), "HTTP listen address")
+	addr := fs.String("addr", envOrDefault("RUNNELD_ADDR", ":7681"), "HTTP listen address")
 	socket := fs.String("socket", os.Getenv("TMUX_SOCKET"), "Optional tmux socket name")
-	fsRoots := fs.String("fs-root", os.Getenv("BRIDGE_FS_ROOTS"), "Optional comma-separated allowed roots")
-	readOnly := fs.Bool("read-only", false, "Run bridge in read-only mode")
+	fsRoots := fs.String("fs-root", os.Getenv("RUNNELD_FS_ROOTS"), "Optional comma-separated allowed roots")
+	readOnly := fs.Bool("read-only", false, "Run runneld in read-only mode")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -522,13 +522,13 @@ func serviceInstall(args []string) int {
 		exePath = resolved
 	}
 
-	_, tokenPath, created, err := ensurePersistedToken(os.Getenv("BRIDGE_TOKEN"), false)
+	_, tokenPath, created, err := ensurePersistedToken(os.Getenv("RUNNELD_TOKEN"), false)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error: failed to initialize token file: %v\n", err)
 		return 1
 	}
 	if created {
-		fmt.Printf("✓ Generated bridge token at %s\n", tokenPath)
+		fmt.Printf("✓ Generated token at %s\n", tokenPath)
 	}
 
 	home, err := os.UserHomeDir()
@@ -544,7 +544,7 @@ func serviceInstall(args []string) int {
 		Socket:     *socket,
 		FSRoots:    *fsRoots,
 		ReadOnly:   *readOnly,
-		LogPath:    filepath.Join(home, "Library", "Logs", "runnel-bridge.log"),
+		LogPath:    filepath.Join(home, "Library", "Logs", "runneld.log"),
 	}
 	if err := validateServiceSpec(spec); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
@@ -612,7 +612,7 @@ func installLaunchAgent(home string, spec serviceSpec) int {
 
 	fmt.Printf("✓ Installed and started macOS LaunchAgent: %s\n", plistPath)
 	fmt.Printf("  Logs: %s\n", spec.LogPath)
-	fmt.Println("  Run `runnel-bridge pair` anytime to view your pairing QR code and token.")
+	fmt.Println("  Run `runneld pair` anytime to view your pairing QR code and token.")
 	return 0
 }
 
@@ -639,8 +639,8 @@ func installSystemdUserUnit(home string, spec serviceSpec) int {
 	}
 
 	fmt.Printf("✓ Installed and started systemd user service: %s\n", unitPath)
-	fmt.Println("  Logs: journalctl --user -u runnel-bridge -f")
-	fmt.Println("  Tip:  Run `sudo loginctl enable-linger $USER` so runnel-bridge stays running after SSH logout/reboot.")
+	fmt.Println("  Logs: journalctl --user -u runneld -f")
+	fmt.Println("  Tip:  Run `sudo loginctl enable-linger $USER` so runneld stays running after SSH logout/reboot.")
 	return 0
 }
 
@@ -694,14 +694,14 @@ func serviceStart() int {
 				return 1
 			}
 		}
-		fmt.Println("✓ Started runnel-bridge service.")
+		fmt.Println("✓ Started runneld service.")
 		return 0
 	case "linux":
 		if out, err := runServiceCmd("systemctl", "--user", "start", systemdUnitName); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
-		fmt.Println("✓ Started runnel-bridge service.")
+		fmt.Println("✓ Started runneld service.")
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "unsupported OS: %s\n", runtime.GOOS)
@@ -723,14 +723,14 @@ func serviceStop() int {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
-		fmt.Println("✓ Stopped runnel-bridge service.")
+		fmt.Println("✓ Stopped runneld service.")
 		return 0
 	case "linux":
 		if out, err := runServiceCmd("systemctl", "--user", "stop", systemdUnitName); err != nil {
 			fmt.Fprintf(os.Stderr, "error: %v\n%s\n", err, strings.TrimSpace(string(out)))
 			return 1
 		}
-		fmt.Println("✓ Stopped runnel-bridge service.")
+		fmt.Println("✓ Stopped runneld service.")
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "unsupported OS: %s\n", runtime.GOOS)
@@ -744,7 +744,7 @@ func serviceStatus() int {
 		target := fmt.Sprintf("gui/%d/%s", os.Getuid(), launchAgentLabel)
 		out, err := runServiceCmd("launchctl", "print", target)
 		if err != nil {
-			fmt.Println("runnel-bridge service is not running.")
+			fmt.Println("runneld service is not running.")
 			return 1
 		}
 		for _, line := range strings.Split(string(out), "\n") {

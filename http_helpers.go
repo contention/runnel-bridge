@@ -132,13 +132,13 @@ func resolvePath(rawPath, home string) string {
 	return clean
 }
 
-// cleanSubprocessEnv returns os.Environ() with sensitive bridge secrets stripped
+// cleanSubprocessEnv returns os.Environ() with sensitive runneld secrets stripped
 // and any extra KEY=VAL entries appended.
 func cleanSubprocessEnv(extra ...string) []string {
 	raw := os.Environ()
 	env := make([]string, 0, len(raw)+len(extra))
 	for _, kv := range raw {
-		if strings.HasPrefix(kv, "BRIDGE_TOKEN=") {
+		if strings.HasPrefix(kv, "RUNNELD_TOKEN=") {
 			continue
 		}
 		env = append(env, kv)

@@ -591,7 +591,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 	switch ctrl.Type {
 	case "scroll":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		a.enqueueScroll(ctrl.Lines)
 		return nil
@@ -668,7 +668,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "new_window":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.NewWindow(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
 			return err
@@ -678,7 +678,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "close_window":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.CloseWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
@@ -688,7 +688,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "rename_window":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.RenameWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index, ctrl.Name); err != nil {
 			return err
@@ -698,7 +698,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "reorder_windows":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.ReorderWindows(ctrlCtx, a.sessionID, ctrl.Order); err != nil {
 			return err
@@ -708,7 +708,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "close_pane":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.CloseActivePane(ctrlCtx, a.sessionID, ctrl.ID); err != nil {
 			return err
@@ -718,7 +718,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "rename_session":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if err := a.server.tmux.RenameSession(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
 			return err
@@ -728,7 +728,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "set_session_dir":
 		if a.readOnly {
-			return errors.New("bridge is running in read-only mode")
+			return errors.New("runneld is running in read-only mode")
 		}
 		if trimmed := strings.TrimSpace(ctrl.Dir); trimmed != "" {
 			clean := resolvePath(trimmed, a.server.homeDir)

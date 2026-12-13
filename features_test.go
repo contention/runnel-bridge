@@ -123,7 +123,7 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 		listPorts: func(context.Context) []ListeningPort {
 			return []ListeningPort{
 				{Port: 3000, Process: "vite"},
-				{Port: 7681, Process: "runnel-bridge"},
+				{Port: 7681, Process: "runneld"},
 				{Port: 8080, Process: "go"},
 			}
 		},
@@ -204,7 +204,7 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 		t.Fatalf("unexpected running status: %+v", st)
 	}
 	if len(st.ListeningPorts) != 2 {
-		t.Fatalf("expected bridge port 7681 to be excluded, got %+v", st.ListeningPorts)
+		t.Fatalf("expected runneld port 7681 to be excluded, got %+v", st.ListeningPorts)
 	}
 	if len(st.Routes) != 2 {
 		t.Fatalf("expected 2 routes, got %+v", st.Routes)
@@ -231,10 +231,10 @@ func TestUnitTailscaleStatusAndServeEndpoints(t *testing.T) {
 		t.Fatalf("unexpected start args: %v", recordedCalls)
 	}
 
-	// Bridge's own excluded port cannot be served/funneled.
+	// runneld's own excluded port cannot be served/funneled.
 	rec = doReq(http.MethodPost, "/tailscale/serve/start", tailscaleServeStartRequest{Port: 7681, Funnel: true})
 	if rec.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 when attempting to expose bridge listen port, got %d: %s", rec.Code, rec.Body.String())
+		t.Fatalf("expected 400 when attempting to expose runneld listen port, got %d: %s", rec.Code, rec.Body.String())
 	}
 
 	// Invalid port rejected
@@ -374,7 +374,7 @@ func TestUnitQRCodeAndServiceTemplates(t *testing.T) {
 	if got := versionInfoBits(7); got != 0x07C94 {
 		t.Fatalf("expected versionInfoBits(7) == 0x07C94, got 0x%X", got)
 	}
-	sampleData := []byte("runnel-bridge-rs-check")
+	sampleData := []byte("runneld-rs-check")
 	ec := rsComputeRemainder(sampleData, 10)
 	fullPoly := append(append([]byte(nil), sampleData...), ec...)
 	for rootIdx := 0; rootIdx < 10; rootIdx++ {
@@ -408,34 +408,34 @@ func TestUnitQRCodeAndServiceTemplates(t *testing.T) {
 	if err != nil || created2 || tok2 != tok1 {
 		t.Fatalf("second ensurePersistedToken should reuse existing token")
 	}
-	// Rotating must generate a fresh token even if an override (e.g. BRIDGE_TOKEN env) is passed.
+	// Rotating must generate a fresh token even if an override (e.g. RUNNELD_TOKEN env) is passed.
 	tok3, _, created3, err := ensurePersistedToken(tok1, true)
 	if err != nil || !created3 || tok3 == tok1 || len(tok3) != 48 {
 		t.Fatalf("rotate=true should generate a brand-new token, got tok=%q created=%v err=%v", tok3, created3, err)
 	}
 
 	// Verify systemdQuote escapes '%' specifiers and validateServiceSpec rejects newlines.
-	if got := systemdQuote("/opt/100%/bin/runnel-bridge"); got != "/opt/100%%/bin/runnel-bridge" {
+	if got := systemdQuote("/opt/100%/bin/runneld"); got != "/opt/100%%/bin/runneld" {
 		t.Fatalf("expected %% to be escaped in systemdQuote, got %q", got)
 	}
-	if err := validateServiceSpec(serviceSpec{BinaryPath: "/usr/bin/runnel-bridge", FSRoots: "/tmp\nExecStartPost=/bin/sh"}); err == nil {
+	if err := validateServiceSpec(serviceSpec{BinaryPath: "/usr/bin/runneld", FSRoots: "/tmp\nExecStartPost=/bin/sh"}); err == nil {
 		t.Fatalf("expected validateServiceSpec to reject newline injection")
 	}
 
 	// Verify launchd & systemd template rendering.
 	spec := serviceSpec{
-		BinaryPath: "/usr/local/bin/runnel-bridge",
-		TokenFile:  "/home/alice/.config/runnel-bridge/token",
+		BinaryPath: "/usr/local/bin/runneld",
+		TokenFile:  "/home/alice/.config/runneld/token",
 		Addr:       ":7681",
 		ReadOnly:   true,
-		LogPath:    "/Users/alice/Library/Logs/runnel-bridge.log",
+		LogPath:    "/Users/alice/Library/Logs/runneld.log",
 	}
 	plist := renderLaunchAgentPlist(spec)
 	if !strings.Contains(plist, launchAgentLabel) || !strings.Contains(plist, "--token-file") || !strings.Contains(plist, "--read-only") {
 		t.Fatalf("unexpected plist output:\n%s", plist)
 	}
 	unit := renderSystemdUnit(spec)
-	if !strings.Contains(unit, "ExecStart=/usr/local/bin/runnel-bridge --addr :7681 --token-file /home/alice/.config/runnel-bridge/token --read-only") {
+	if !strings.Contains(unit, "ExecStart=/usr/local/bin/runneld --addr :7681 --token-file /home/alice/.config/runneld/token --read-only") {
 		t.Fatalf("unexpected systemd unit output:\n%s", unit)
 	}
 }
