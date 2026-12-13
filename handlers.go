@@ -15,14 +15,19 @@ import (
 const defaultMaxWSConnections = 64
 
 type ServerConfig struct {
-	FSRoots          []string
-	ReadOnly         bool
-	AllowQueryToken  bool
-	TrustProxy       bool
-	DisableFunnel    bool
-	MaxWSConnections int
-	ListenPort       int
-	Tailscale        *TailscaleClient
+	FSRoots             []string
+	ReadOnly            bool
+	AllowQueryToken     bool
+	TrustProxy          bool
+	DisableFunnel       bool
+	DisableAutoBellHook bool
+	MaxWSConnections    int
+	ListenPort          int
+	ListenAddr          string
+	TokenFile           string
+	ExecPath            string
+	HomeDir             string
+	Tailscale           *TailscaleClient
 }
 
 type HealthResponse struct {
@@ -75,6 +80,9 @@ type Server struct {
 	cachedTmuxOK  bool
 	cachedTmuxVer string
 	tmuxCheckedAt time.Time
+
+	bellHookMu        sync.Mutex
+	bellHookInstalled atomic.Bool
 }
 
 func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
@@ -83,7 +91,10 @@ func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
 		cfg = cfgs[0]
 	}
 
-	home, _ := os.UserHomeDir()
+	home := strings.TrimSpace(cfg.HomeDir)
+	if home == "" {
+		home, _ = os.UserHomeDir()
+	}
 	var resolvedRoots []string
 	for _, raw := range cfg.FSRoots {
 		clean := resolvePath(raw, home)
@@ -311,6 +322,8 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("GET /notifications", s.handleListNotifications)
 	authed.HandleFunc("POST /notifications", s.requireWritable(s.handleCreateNotification))
 	authed.HandleFunc("POST /notifications/ack", s.handleAckNotifications)
+	authed.HandleFunc("GET /notifications/hooks", s.handleNotificationHooksStatus)
+	authed.HandleFunc("POST /notifications/hooks", s.requireWritable(s.handleSetNotificationHooks))
 	authed.HandleFunc("GET /events", s.handleEventsWS)
 
 	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, s.cfg.TrustProxy, authed))
@@ -377,6 +390,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		writeTmuxError(w, err)
 		return
 	}
+	if len(sessions) > 0 {
+		s.ensureTmuxBellHookAsync()
+	}
 	for i := range sessions {
 		count, kind := s.notifications.SessionSummary(sessions[i].Name)
 		sessions[i].UnreadNotifications = count
@@ -409,6 +425,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeTmuxError(w, err)
 		return
 	}
+	s.ensureTmuxBellHookAsync()
 	writeJSON(w, http.StatusCreated, session)
 }
 

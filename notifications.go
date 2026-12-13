@@ -660,6 +660,14 @@ type claudeHookInput struct {
 	Notification  string `json:"notification_type"`
 }
 
+type agyHookInput struct {
+	HookEventName     string `json:"hookEventName"`
+	TerminationReason string `json:"terminationReason"`
+	Error             string `json:"error"`
+	FullyIdle         *bool  `json:"fullyIdle"`
+	LastUserInput     string `json:"lastUserInput"`
+}
+
 func runNotifyCommand(args []string) int {
 	fs := flag.NewFlagSet("notify", flag.ContinueOnError)
 	addr := fs.String("addr", envOrDefault("RUNNELD_ADDR", ":7681"), "runneld listen address or base URL")
@@ -677,9 +685,15 @@ func runNotifyCommand(args []string) int {
 	command := fs.String("command", "", "Foreground command running in pane (used for bell filtering)")
 	fromBell := fs.Bool("from-bell", false, "Mark event as coming from tmux alert-bell hook")
 	fromClaudeHook := fs.Bool("from-claude-hook", false, "Parse Claude Code hook JSON from stdin")
+	fromAgyHook := fs.Bool("from-agy-hook", false, "Parse Antigravity (agy) hook JSON from stdin")
 	force := fs.Bool("force", false, "Bypass bell denylist and cooldown throttling")
 	if err := fs.Parse(args); err != nil {
 		return 2
+	}
+
+	if *fromAgyHook {
+		// Antigravity parses hook stdout strictly as protojson; always emit an empty valid JSON object.
+		defer fmt.Println("{}")
 	}
 
 	req := createNotificationRequest{
@@ -711,10 +725,20 @@ func runNotifyCommand(args []string) int {
 		applyClaudeHookStdin(&req)
 	}
 
+	if *fromAgyHook {
+		req.Source = "hook"
+		if req.Agent == "" {
+			req.Agent = "agy"
+		}
+		if skip := applyAgyHookStdin(&req); skip {
+			return 0
+		}
+	}
+
 	// Auto-resolve missing tmux context from TMUX_PANE or windowID.
+	tmux := NewTmuxClient(*socketName)
 	if req.Session == "" || req.WindowID == "" || (*fromBell && req.Command == "") {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		tmux := NewTmuxClient(*socketName)
 		target := req.PaneID
 		if target == "" {
 			target = req.WindowID
@@ -746,8 +770,36 @@ func runNotifyCommand(args []string) int {
 	}
 
 	if req.Session == "" {
+		// Native agent hooks also run when an agent is started outside tmux (e.g. IDE / plain terminal);
+		// silently no-op instead of failing the agent's hook loop.
+		if *fromClaudeHook || *fromAgyHook {
+			return 0
+		}
 		fmt.Fprintln(os.Stderr, "error: --session is required when not running inside tmux")
 		return 2
+	}
+
+	// For tmux bell alerts without an explicit kind/title, inspect the bottom lines of the pane
+	// so agents get automatic permission / error / done classification with zero per-agent config.
+	if *fromBell && req.Kind == "bell" && req.Title == "" && (req.Force || !isDeniedBellCommand(req.Command)) {
+		target := req.PaneID
+		if target == "" {
+			target = req.WindowID
+		}
+		if target != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			if paneText, err := tmux.CapturePaneTail(ctx, target, 25); err == nil {
+				classifiedKind, classifiedTitle, classifiedBody := classifyBellPaneOutput(paneText, req.Command, req.Agent)
+				req.Kind = classifiedKind
+				if classifiedTitle != "" {
+					req.Title = classifiedTitle
+				}
+				if req.Body == "" && classifiedBody != "" {
+					req.Body = classifiedBody
+				}
+			}
+			cancel()
+		}
 	}
 
 	token := resolveNotifyToken(*tokenFlag, *tokenFile)
@@ -825,6 +877,44 @@ func applyClaudeHookStdin(req *createNotificationRequest) {
 			req.Body = "Tool: " + tool
 		}
 	}
+}
+
+func applyAgyHookStdin(req *createNotificationRequest) (skip bool) {
+	if isTerminalFile(os.Stdin) {
+		return false
+	}
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 32*1024))
+	if err != nil || len(bytes.TrimSpace(raw)) == 0 {
+		return false
+	}
+	return applyAgyHookPayload(raw, req)
+}
+
+func applyAgyHookPayload(raw []byte, req *createNotificationRequest) (skip bool) {
+	var hook agyHookInput
+	if err := json.Unmarshal(raw, &hook); err != nil {
+		return false
+	}
+	reason := strings.ToUpper(strings.TrimSpace(hook.TerminationReason))
+	if reason == "USER_CANCELED" {
+		return true
+	}
+	errMsg := strings.TrimSpace(hook.Error)
+	if req.Kind == "" {
+		if reason == "ERROR" || errMsg != "" {
+			req.Kind = "error"
+		} else {
+			req.Kind = "done"
+		}
+	}
+	if req.Body == "" {
+		if errMsg != "" {
+			req.Body = errMsg
+		} else if prompt := strings.TrimSpace(hook.LastUserInput); prompt != "" {
+			req.Body = prompt
+		}
+	}
+	return false
 }
 
 func resolveNotifyToken(flagToken, flagTokenFile string) string {

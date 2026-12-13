@@ -237,6 +237,7 @@ func runInitCommand(args []string) int {
 	rotate := fs.Bool("rotate", false, "Generate a fresh token even if one already exists")
 	noQR := fs.Bool("no-qr", false, "Do not print the terminal QR code")
 	installSvc := fs.Bool("install-service", false, "Also install and start the background service")
+	installHooks := fs.Bool("install-hooks", false, "Install native notification hooks for detected coding agents")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -286,6 +287,36 @@ func runInitCommand(args []string) int {
 
 	printPairingBlock(host, token, tokenPath, !*noQR)
 
+	if home, homeErr := os.UserHomeDir(); homeErr == nil {
+		hm := HookManager{
+			HomeDir:    home,
+			ExecPath:   resolveHookExecutable(nil, nil),
+			Addr:       *addr,
+			SocketName: os.Getenv("TMUX_SOCKET"),
+		}
+		hookStatus := hm.Status(false)
+		var missingDetected []string
+		for _, a := range hookStatus.Agents {
+			if a.Detected && !a.Installed {
+				missingDetected = append(missingDetected, a.Name)
+			}
+		}
+		if len(missingDetected) > 0 {
+			shouldInstall := *installHooks
+			if !shouldInstall && isTerminalFile(os.Stdin) {
+				prompt := fmt.Sprintf("Install native notification hooks for %s? [Y/n] ", strings.Join(missingDetected, " and "))
+				shouldInstall = promptYesNoDefaultYes(os.Stdin, prompt)
+			}
+			if shouldInstall {
+				if res, hookErr := hm.SetEnabled(true, nil, false); hookErr != nil {
+					fmt.Fprintf(os.Stderr, "! Warning: failed to install native agent hooks: %v\n", hookErr)
+				} else if res.Summary != "" {
+					fmt.Println("✓ " + res.Summary)
+				}
+			}
+		}
+	}
+
 	if *installSvc {
 		return runServiceCommand([]string{"install", "--addr", *addr})
 	}
@@ -298,6 +329,7 @@ func runInitCommand(args []string) int {
 		fmt.Println("  • Start as systemd service:     runneld service install")
 	}
 	fmt.Println("  • Or run in the foreground:     runneld")
+	fmt.Println("  • Manage native agent hooks:    runneld hooks status | install | uninstall")
 	return 0
 }
 

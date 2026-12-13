@@ -34,6 +34,8 @@ func main() {
 			os.Exit(runServiceCommand(os.Args[2:]))
 		case "notify":
 			os.Exit(runNotifyCommand(os.Args[2:]))
+		case "hooks":
+			os.Exit(runHooksCommand(os.Args[2:]))
 		case "version":
 			fmt.Printf("runneld %s (%s, %s/%s, built %s)\n", buildVersion, buildCommit, runtime.GOOS, runtime.GOARCH, buildDate)
 			return
@@ -58,6 +60,7 @@ func printRootUsage() {
 	fmt.Println("  runneld pair [flags]              Show saved pairing URI and QR code")
 	fmt.Println("  runneld service <action> [flags]  Manage background service (install|uninstall|start|stop|status)")
 	fmt.Println("  runneld notify [flags]            Send an agent or tmux bell notification to runneld")
+	fmt.Println("  runneld hooks <action> [flags]    Manage native agent hooks (status|install|uninstall)")
 	fmt.Println("  runneld version                   Print version information")
 }
 
@@ -89,6 +92,7 @@ func runServer(args []string) {
 	allowQueryToken := fs.Bool("allow-query-token", false, "Allow legacy ?token= query parameter authentication")
 	trustProxy := fs.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from loopback reverse proxies for rate limiting")
 	disableFunnel := fs.Bool("disable-funnel", false, "Disallow exposing local ports publicly via Tailscale Funnel")
+	disableBellHook := fs.Bool("disable-bell-hook", false, "Disable automatic in-memory tmux alert-bell hook registration")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
@@ -161,13 +165,18 @@ func runServer(args []string) {
 	}
 
 	srv := NewServer(tmux, authToken, ServerConfig{
-		FSRoots:         allowedRoots,
-		ReadOnly:        *readOnly,
-		AllowQueryToken: *allowQueryToken,
-		TrustProxy:      *trustProxy,
-		DisableFunnel:   *disableFunnel,
-		ListenPort:      parseListenPort(*addr),
+		FSRoots:             allowedRoots,
+		ReadOnly:            *readOnly,
+		AllowQueryToken:     *allowQueryToken,
+		TrustProxy:          *trustProxy,
+		DisableFunnel:       *disableFunnel,
+		DisableAutoBellHook: *disableBellHook,
+		ListenPort:          parseListenPort(*addr),
+		ListenAddr:          *addr,
+		TokenFile:           *tokenFile,
+		ExecPath:            resolveHookExecutable(nil, nil),
 	})
+	srv.ensureTmuxBellHookAsync()
 
 	httpServer := &http.Server{
 		Addr:              *addr,
@@ -216,6 +225,9 @@ func runServer(args []string) {
 
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if !*disableBellHook {
+		tmux.RemoveBellHook(shutdownCtx)
+	}
 	if err := httpServer.Shutdown(shutdownCtx); err != nil {
 		slog.Warn("http server shutdown error", "err", err)
 	}
