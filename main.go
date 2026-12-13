@@ -32,6 +32,8 @@ func main() {
 			os.Exit(runPairCommand(os.Args[2:]))
 		case "service":
 			os.Exit(runServiceCommand(os.Args[2:]))
+		case "notify":
+			os.Exit(runNotifyCommand(os.Args[2:]))
 		case "version":
 			fmt.Printf("runneld %s (%s, %s/%s, built %s)\n", buildVersion, buildCommit, runtime.GOOS, runtime.GOARCH, buildDate)
 			return
@@ -55,6 +57,7 @@ func printRootUsage() {
 	fmt.Println("  runneld init [flags]              Generate/save token and display pairing QR code")
 	fmt.Println("  runneld pair [flags]              Show saved pairing URI and QR code")
 	fmt.Println("  runneld service <action> [flags]  Manage background service (install|uninstall|start|stop|status)")
+	fmt.Println("  runneld notify [flags]            Send an agent or tmux bell notification to runneld")
 	fmt.Println("  runneld version                   Print version information")
 }
 

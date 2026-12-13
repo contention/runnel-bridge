@@ -31,7 +31,9 @@ const (
 	defaultTmuxCmdTimeout     = 10 * time.Second
 	defaultTmuxMaxOutputBytes = 256 * 1024
 	scrollbackMaxOutputBytes  = 4 * 1024 * 1024
-	tmuxFieldSep              = "\x1f"
+	// Use a printable ASCII delimiter so tmux never sanitizes it in non-UTF-8
+	// locales (e.g. launchd/systemd where tmux 3.8 turns 0x1f into '_').
+	tmuxFieldSep = "<<RUNNELD_SEP>>"
 )
 
 func isValidSessionName(name string) bool {
@@ -58,12 +60,14 @@ func isValidWindowName(name string) bool {
 
 // Session represents a tmux session.
 type Session struct {
-	Name     string `json:"name"`
-	Windows  int    `json:"windows"`
-	Attached int    `json:"attached"`
-	Created  int64  `json:"created"`
-	Activity int64  `json:"activity"`
-	Dir      string `json:"dir,omitempty"`
+	Name                 string `json:"name"`
+	Windows              int    `json:"windows"`
+	Attached             int    `json:"attached"`
+	Created              int64  `json:"created"`
+	Activity             int64  `json:"activity"`
+	Dir                  string `json:"dir,omitempty"`
+	UnreadNotifications  int    `json:"unread_notifications,omitempty"`
+	HighestAttentionKind string `json:"highest_attention_kind,omitempty"`
 }
 
 // Window represents a tmux window inside a session.
@@ -98,10 +102,16 @@ func NewTmuxClient(socketName string) *TmuxClient {
 }
 
 func (c *TmuxClient) baseArgs(args ...string) []string {
-	if c.SocketName != "" {
-		return append([]string{"-L", c.SocketName}, args...)
+	prefix := make([]string, 0, 3)
+	if len(args) == 0 || args[0] != "-V" {
+		// Force UTF-8 output regardless of launchd/systemd C locale so Unicode
+		// window titles and directories are preserved intact.
+		prefix = append(prefix, "-u")
 	}
-	return args
+	if c.SocketName != "" {
+		prefix = append(prefix, "-L", c.SocketName)
+	}
+	return append(prefix, args...)
 }
 
 // CheckAvailable reports whether the tmux binary is installed and returns its version string.

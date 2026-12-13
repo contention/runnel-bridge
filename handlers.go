@@ -26,12 +26,13 @@ type ServerConfig struct {
 }
 
 type HealthResponse struct {
-	Status        string `json:"status"`
-	Version       string `json:"version,omitempty"`
-	OS            string `json:"os"`
-	Arch          string `json:"arch"`
-	TmuxAvailable bool   `json:"tmux_available"`
-	TmuxVersion   string `json:"tmux_version,omitempty"`
+	Status              string `json:"status"`
+	Version             string `json:"version,omitempty"`
+	OS                  string `json:"os"`
+	Arch                string `json:"arch"`
+	TmuxAvailable       bool   `json:"tmux_available"`
+	TmuxVersion         string `json:"tmux_version,omitempty"`
+	UnreadNotifications int    `json:"unread_notifications,omitempty"`
 }
 
 type savedStatusState struct {
@@ -45,10 +46,11 @@ type savedStatusState struct {
 }
 
 type Server struct {
-	tmux      *TmuxClient
-	tailscale *TailscaleClient
-	token     string
-	cfg       ServerConfig
+	tmux          *TmuxClient
+	tailscale     *TailscaleClient
+	notifications *NotificationStore
+	token         string
+	cfg           ServerConfig
 
 	homeDir      string
 	allowedRoots []string
@@ -107,6 +109,7 @@ func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
 	return &Server{
 		tmux:           tmux,
 		tailscale:      tsClient,
+		notifications:  NewNotificationStore(),
 		token:          token,
 		cfg:            cfg,
 		homeDir:        home,
@@ -305,6 +308,10 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("GET /tailscale/status", s.handleTailscaleStatus)
 	authed.HandleFunc("POST /tailscale/serve/start", s.requireWritable(s.handleTailscaleServeStart))
 	authed.HandleFunc("POST /tailscale/serve/stop", s.requireWritable(s.handleTailscaleServeStop))
+	authed.HandleFunc("GET /notifications", s.handleListNotifications)
+	authed.HandleFunc("POST /notifications", s.requireWritable(s.handleCreateNotification))
+	authed.HandleFunc("POST /notifications/ack", s.handleAckNotifications)
+	authed.HandleFunc("GET /events", s.handleEventsWS)
 
 	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, s.cfg.TrustProxy, authed))
 	return mux
@@ -313,12 +320,13 @@ func (s *Server) Handler() http.Handler {
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	tmuxOK, tmuxVer := s.checkTmuxCached(r.Context())
 	writeJSON(w, http.StatusOK, HealthResponse{
-		Status:        "ok",
-		Version:       buildVersion,
-		OS:            runtime.GOOS,
-		Arch:          runtime.GOARCH,
-		TmuxAvailable: tmuxOK,
-		TmuxVersion:   tmuxVer,
+		Status:              "ok",
+		Version:             buildVersion,
+		OS:                  runtime.GOOS,
+		Arch:                runtime.GOARCH,
+		TmuxAvailable:       tmuxOK,
+		TmuxVersion:         tmuxVer,
+		UnreadNotifications: s.notifications.UnreadCount(),
 	})
 }
 
@@ -368,6 +376,11 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		writeTmuxError(w, err)
 		return
+	}
+	for i := range sessions {
+		count, kind := s.notifications.SessionSummary(sessions[i].Name)
+		sessions[i].UnreadNotifications = count
+		sessions[i].HighestAttentionKind = kind
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": sessions})
 }
@@ -422,10 +435,12 @@ func (s *Server) handleUpdateSession(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if req.Name != nil && *req.Name != currentName {
+		oldName := currentName
 		if err := s.tmux.RenameSession(r.Context(), currentName, *req.Name); err != nil {
 			writeTmuxError(w, err)
 			return
 		}
+		s.notifications.RenameSession(oldName, *req.Name)
 		currentName = *req.Name
 	}
 
@@ -454,6 +469,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		writeTmuxError(w, err)
 		return
 	}
+	s.notifications.PruneSession(name)
 	w.WriteHeader(http.StatusNoContent)
 }
 
