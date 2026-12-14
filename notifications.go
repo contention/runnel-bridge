@@ -596,7 +596,9 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Origin validated above; route protected by bearer auth.
+		InsecureSkipVerify:   true, // Origin validated above; route protected by bearer auth.
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: 512,
 	})
 	if err != nil {
 		slog.Warn("events websocket accept error", "err", err)

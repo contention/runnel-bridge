@@ -157,6 +157,7 @@ func (s *Server) resolveGitRoot(ctx context.Context, rawPath string) (string, er
 
 func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 	rawPath := r.URL.Query().Get("path")
+	summaryOnly := parseBoolQuery(r, "summary")
 	root, err := s.resolveGitRoot(r.Context(), rawPath)
 	if err != nil {
 		if errors.Is(err, ErrNotGitRepo) {
@@ -164,6 +165,17 @@ func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeGitLookupError(w, err)
+		return
+	}
+
+	// Lightweight summary mode for session badges skips log, default-branch, and divergence lookups.
+	if summaryOnly {
+		statusOut, _, statusStderr, statusErr := runGitLimited(r.Context(), root, maxGitStatusBytes, "status", "--porcelain=v2", "--branch", "-uall", "-z")
+		if statusErr != nil {
+			writeJSONError(w, http.StatusInternalServerError, gitErrMsg(statusStderr, statusErr))
+			return
+		}
+		writeJSON(w, http.StatusOK, parseGitStatusPorcelainV2Z(root, statusOut))
 		return
 	}
 

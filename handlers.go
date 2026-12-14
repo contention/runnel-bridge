@@ -265,8 +265,7 @@ func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
 		_ = s.tmux.ClearWindowLocalSizeOverride(ctx, sessionID)
 		return
 	}
-	prevVal, hadLocal, _ := s.tmux.SessionStatusOption(ctx, sessionID)
-	prevWS, hadLocalWS, _ := s.tmux.SessionWindowSizeOption(ctx, sessionID)
+	prevVal, hadLocal, prevWS, hadLocalWS, _ := s.tmux.SessionAttachOptions(ctx, sessionID)
 	st.hadLocal = hadLocal
 	st.prevValue = prevVal
 	st.hadLocalWindowSize = hadLocalWS
@@ -359,7 +358,7 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("GET /events", s.handleEventsWS)
 
 	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, s.cfg.TrustProxy, authed))
-	return withSecurityHeaders(mux)
+	return withSecurityHeaders(withGzip(mux))
 }
 
 func withSecurityHeaders(next http.Handler) http.Handler {
@@ -535,11 +534,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionCWD(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if dir, err := s.tmux.SessionDir(r.Context(), name); err == nil && dir != "" {
-		writeJSON(w, http.StatusOK, map[string]string{"dir": dir})
-		return
-	}
-	dir, err := s.tmux.ActivePaneDir(r.Context(), name)
+	dir, err := s.tmux.SessionCWD(r.Context(), name)
 	if err != nil {
 		writeTmuxError(w, err)
 		return

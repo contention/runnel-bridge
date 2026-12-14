@@ -282,6 +282,40 @@ func (c *TmuxClient) NewSession(ctx context.Context, name, startDir string) (Ses
 	return Session{Name: createdName, Windows: 1, Dir: cleanDir}, nil
 }
 
+// SessionCWD returns the session's saved @default_dir if set, otherwise the active pane's
+// working directory, using a single tmux list-panes subprocess call.
+func (c *TmuxClient) SessionCWD(ctx context.Context, sessionRef string) (string, error) {
+	target, err := sessionTarget(sessionRef)
+	if err != nil {
+		return "", err
+	}
+	const format = "#{pane_active}" + tmuxFieldSep + "#{@default_dir}" + tmuxFieldSep + "#{pane_current_path}"
+	out, stderr, err := c.run(ctx, "list-panes", "-t", target, "-F", format)
+	if err != nil {
+		if isNoServerError(stderr) || isNotFoundError(stderr) {
+			return "", ErrSessionNotFound
+		}
+		return "", fmt.Errorf("tmux list-panes: %s: %w", strings.TrimSpace(stderr), err)
+	}
+	var fallback string
+	for _, line := range splitNonEmptyLines(out) {
+		parts := strings.SplitN(line, tmuxFieldSep, 3)
+		if len(parts) != 3 {
+			continue
+		}
+		if defaultDir := strings.TrimSpace(parts[1]); defaultDir != "" {
+			return defaultDir, nil
+		}
+		if parts[0] == "1" {
+			return parts[2], nil
+		}
+		if fallback == "" {
+			fallback = parts[2]
+		}
+	}
+	return fallback, nil
+}
+
 // ActivePaneDir returns the working directory of the active pane in the session.
 func (c *TmuxClient) ActivePaneDir(ctx context.Context, sessionRef string) (string, error) {
 	target, err := sessionTarget(sessionRef)
@@ -562,6 +596,16 @@ func (c *TmuxClient) ListWindows(ctx context.Context, sessionRef string) ([]Wind
 
 // SelectWindow switches the active window in a session by window ID (e.g. "@1") or index.
 func (c *TmuxClient) SelectWindow(ctx context.Context, sessionRef, windowID string, index *int) error {
+	return c.selectWindowInternal(ctx, sessionRef, windowID, index, false)
+}
+
+// SelectWindowAndClearSizeOverride switches the active window and clears any window-local
+// `window-size` override in a single tmux invocation when clearOverride is true.
+func (c *TmuxClient) SelectWindowAndClearSizeOverride(ctx context.Context, sessionRef, windowID string, index *int, clearOverride bool) error {
+	return c.selectWindowInternal(ctx, sessionRef, windowID, index, clearOverride)
+}
+
+func (c *TmuxClient) selectWindowInternal(ctx context.Context, sessionRef, windowID string, index *int, clearOverride bool) error {
 	if windowID != "" {
 		if err := c.verifyWindowInSession(ctx, sessionRef, windowID); err != nil {
 			return err
@@ -571,7 +615,14 @@ func (c *TmuxClient) SelectWindow(ctx context.Context, sessionRef, windowID stri
 	if err != nil {
 		return err
 	}
-	_, stderr, err := c.run(ctx, "select-window", "-t", target)
+	args := []string{"select-window", "-t", target}
+	if clearOverride {
+		sessTarget, err := sessionTarget(sessionRef)
+		if err == nil {
+			args = append(args, ";", "set-window-option", "-qu", "-t", sessTarget, "window-size")
+		}
+	}
+	_, stderr, err := c.run(ctx, args...)
 	if err != nil {
 		return fmt.Errorf("tmux select-window: %s: %w", strings.TrimSpace(stderr), err)
 	}
@@ -675,6 +726,34 @@ func (c *TmuxClient) CaptureScrollback(ctx context.Context, sessionRef string, m
 		}, nil
 	}
 	return ScrollbackSnapshot{}, nil
+}
+
+// SessionAttachOptions reads both session-local `status` and `window-size` options in a
+// single `tmux show-options` invocation to minimize attach latency.
+func (c *TmuxClient) SessionAttachOptions(ctx context.Context, sessionRef string) (statusVal string, hadLocalStatus bool, wsVal string, hadLocalWS bool, err error) {
+	target, err := c.resolveOptionTarget(ctx, sessionRef)
+	if err != nil {
+		return "", false, "", false, err
+	}
+	out, _, runErr := c.run(ctx, "show-options", "-q", "-t", target)
+	if runErr != nil {
+		return "", false, "", false, nil
+	}
+	for _, line := range splitNonEmptyLines(out) {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		switch fields[0] {
+		case "status":
+			statusVal = fields[1]
+			hadLocalStatus = true
+		case "window-size":
+			wsVal = fields[1]
+			hadLocalWS = true
+		}
+	}
+	return statusVal, hadLocalStatus, wsVal, hadLocalWS, nil
 }
 
 // SessionStatusOption reads the session-local `status` option (if explicitly set).

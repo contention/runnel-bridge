@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"errors"
 	"io"
@@ -10,9 +11,130 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
+
+const gzipMinBytes = 512
+
+var gzipWriterPool = sync.Pool{
+	New: func() any {
+		w, _ := gzip.NewWriterLevel(io.Discard, gzip.BestSpeed)
+		return w
+	},
+}
+
+type gzipResponseWriter struct {
+	http.ResponseWriter
+	statusCode  int
+	wroteHeader bool
+	decided     bool
+	compressing bool
+	buf         bytes.Buffer
+	gz          *gzip.Writer
+}
+
+func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
+	return g.ResponseWriter
+}
+
+func (g *gzipResponseWriter) WriteHeader(code int) {
+	if g.wroteHeader {
+		return
+	}
+	g.statusCode = code
+	g.wroteHeader = true
+	if code == http.StatusNoContent || code == http.StatusNotModified || (code >= 100 && code < 200) {
+		g.decided = true
+		g.compressing = false
+		g.ResponseWriter.WriteHeader(code)
+	}
+}
+
+func (g *gzipResponseWriter) Write(p []byte) (int, error) {
+	if !g.wroteHeader {
+		g.statusCode = http.StatusOK
+		g.wroteHeader = true
+	}
+	if g.decided {
+		if g.compressing {
+			return g.gz.Write(p)
+		}
+		return g.ResponseWriter.Write(p)
+	}
+
+	g.buf.Write(p)
+	if g.buf.Len() >= gzipMinBytes {
+		if err := g.startGzip(); err != nil {
+			return 0, err
+		}
+	}
+	return len(p), nil
+}
+
+func (g *gzipResponseWriter) startGzip() error {
+	g.decided = true
+	// Respect handlers that already set Content-Encoding.
+	if g.Header().Get("Content-Encoding") != "" {
+		g.compressing = false
+		g.ResponseWriter.WriteHeader(g.statusCode)
+		if g.buf.Len() > 0 {
+			_, err := g.ResponseWriter.Write(g.buf.Bytes())
+			g.buf.Reset()
+			return err
+		}
+		return nil
+	}
+
+	g.compressing = true
+	g.Header().Del("Content-Length")
+	g.Header().Set("Content-Encoding", "gzip")
+	g.Header().Add("Vary", "Accept-Encoding")
+	g.ResponseWriter.WriteHeader(g.statusCode)
+
+	gz := gzipWriterPool.Get().(*gzip.Writer)
+	gz.Reset(g.ResponseWriter)
+	g.gz = gz
+	if g.buf.Len() > 0 {
+		_, err := g.gz.Write(g.buf.Bytes())
+		g.buf.Reset()
+		return err
+	}
+	return nil
+}
+
+func (g *gzipResponseWriter) Close() {
+	if g.compressing && g.gz != nil {
+		_ = g.gz.Close()
+		g.gz.Reset(io.Discard)
+		gzipWriterPool.Put(g.gz)
+		g.gz = nil
+		return
+	}
+	if !g.decided && g.wroteHeader {
+		g.decided = true
+		g.ResponseWriter.WriteHeader(g.statusCode)
+		if g.buf.Len() > 0 {
+			_, _ = g.ResponseWriter.Write(g.buf.Bytes())
+			g.buf.Reset()
+		}
+	}
+}
+
+func withGzip(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead ||
+			r.Header.Get("Upgrade") != "" ||
+			!strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			next.ServeHTTP(w, r)
+			return
+		}
+		grw := &gzipResponseWriter{ResponseWriter: w}
+		defer grw.Close()
+		next.ServeHTTP(grw, r)
+	})
+}
 
 var (
 	ErrPathForbidden  = errors.New("path outside allowed roots")

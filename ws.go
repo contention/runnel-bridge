@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -42,6 +44,7 @@ type clientControlMessage struct {
 	Dir          string   `json:"dir,omitempty"`
 	DetachOthers bool     `json:"detach_others,omitempty"`
 	Order        []string `json:"order,omitempty"`
+	Force        bool     `json:"force,omitempty"`
 }
 
 type windowsEvent struct {
@@ -61,9 +64,10 @@ type sessionDirEvent struct {
 
 type scrollbackEvent struct {
 	Type         string `json:"type"`
-	Data         string `json:"data"`
-	HistoryLines int    `json:"history_lines"`
-	Alternate    bool   `json:"alternate"`
+	Data         string `json:"data,omitempty"`
+	HistoryLines int    `json:"history_lines,omitempty"`
+	Alternate    bool   `json:"alternate,omitempty"`
+	Unchanged    bool   `json:"unchanged,omitempty"`
 }
 
 type errorEvent struct {
@@ -101,7 +105,9 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	}
 
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true, // Origin validated above; route protected by bearer auth.
+		InsecureSkipVerify:   true, // Origin validated above; route protected by bearer auth.
+		CompressionMode:      websocket.CompressionNoContextTakeover,
+		CompressionThreshold: 512,
 	})
 	if err != nil {
 		slog.Warn("websocket accept error", "session", sessionName, "err", err)
@@ -249,6 +255,38 @@ type attachSession struct {
 	scrollMu           sync.Mutex
 	pendingScrollLines int
 	scrollCh           chan struct{}
+
+	scrollbackHashMu   sync.Mutex
+	hasScrollbackHash  bool
+	lastScrollbackHash [32]byte
+}
+
+func (a *attachSession) invalidateScrollbackHash() {
+	a.scrollbackHashMu.Lock()
+	a.hasScrollbackHash = false
+	a.scrollbackHashMu.Unlock()
+}
+
+func (a *attachSession) checkAndUpdateScrollbackHash(snap ScrollbackSnapshot, force bool) bool {
+	h := sha256.New()
+	var meta [9]byte
+	if snap.Alternate {
+		meta[0] = 1
+	}
+	binary.LittleEndian.PutUint64(meta[1:], uint64(snap.HistoryLines))
+	_, _ = h.Write(meta[:])
+	_, _ = io.WriteString(h, snap.Data)
+	var sum [32]byte
+	h.Sum(sum[:0])
+
+	a.scrollbackHashMu.Lock()
+	defer a.scrollbackHashMu.Unlock()
+	if !force && a.hasScrollbackHash && a.lastScrollbackHash == sum {
+		return true
+	}
+	a.lastScrollbackHash = sum
+	a.hasScrollbackHash = true
+	return false
 }
 
 // setPTY attaches the initialized PTY/command to the session under ptyMu.
@@ -451,23 +489,113 @@ func (a *attachSession) streamPTY() {
 		return
 	}
 
-	buf := make([]byte, 16*1024)
-	for {
-		n, readErr := ptmx.Read(buf)
-		if n > 0 {
-			a.markActive()
-			if err := a.writeBinary(buf[:n]); err != nil {
+	// Read from the PTY on a dedicated goroutine so large tmux screen repaints
+	// (which macOS PTYs split into ~1 KB reads) can be coalesced over a 3 ms window
+	// into a single atomic WebSocket frame, preventing clear-then-partial-paint flashes
+	// while keeping small interactive keystroke echoes at 0 ms added latency.
+	chunkCh := make(chan []byte, 16)
+	go func() {
+		defer close(chunkCh)
+		buf := make([]byte, 16*1024)
+		for {
+			n, readErr := ptmx.Read(buf)
+			if n > 0 {
+				cp := make([]byte, n)
+				copy(cp, buf[:n])
+				select {
+				case chunkCh <- cp:
+				case <-a.ctx.Done():
+					return
+				}
+			}
+			if readErr != nil {
+				if !errors.Is(readErr, io.EOF) {
+					// On macOS, closing a PTY often surfaces as EIO; expected on detach.
+				}
 				return
 			}
 		}
-		if readErr != nil {
-			if !errors.Is(readErr, io.EOF) {
-				// On macOS, closing a PTY often surfaces as EIO; expected on detach.
-			}
+	}()
+
+	const (
+		coalesceThresholdBytes = 512
+		maxCoalescedBytes      = 32 * 1024
+		coalesceWindow         = 3 * time.Millisecond
+	)
+
+	batch := make([]byte, 0, maxCoalescedBytes)
+	timer := time.NewTimer(coalesceWindow)
+	if !timer.Stop() {
+		select {
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+
+	flush := func() bool {
+		if len(batch) == 0 {
+			return true
+		}
+		a.markActive()
+		err := a.writeBinary(batch)
+		batch = batch[:0]
+		return err == nil
+	}
+
+	for {
+		first, ok := <-chunkCh
+		if !ok {
 			// Cancel context first so concurrent writers exit immediately without
 			// waiting on the close handshake.
 			a.cancel()
 			_ = a.conn.Close(websocket.StatusNormalClosure, "tmux detached")
+			return
+		}
+
+		// Fast path: small interactive keystroke echo with nothing queued -> flush immediately (0 ms).
+		if len(first) < coalesceThresholdBytes && len(chunkCh) == 0 {
+			a.markActive()
+			if err := a.writeBinary(first); err != nil {
+				return
+			}
+			continue
+		}
+
+		batch = append(batch[:0], first...)
+		timer.Reset(coalesceWindow)
+
+	coalesceLoop:
+		for len(batch) < maxCoalescedBytes {
+			select {
+			case more, moreOK := <-chunkCh:
+				if !moreOK {
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					_ = flush()
+					a.cancel()
+					_ = a.conn.Close(websocket.StatusNormalClosure, "tmux detached")
+					return
+				}
+				batch = append(batch, more...)
+			case <-timer.C:
+				break coalesceLoop
+			case <-a.ctx.Done():
+				return
+			}
+		}
+
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		if !flush() {
 			return
 		}
 	}
@@ -476,6 +604,7 @@ func (a *attachSession) streamPTY() {
 func (a *attachSession) pollLoop() {
 	var lastRaw string
 	var lastSnapshot string
+	var lastActiveWindowKey string
 	lastSessionName := a.initialName
 	lastSessionDir := "\x00" // sentinel so initial session_dir is always sent on connect
 
@@ -504,6 +633,17 @@ func (a *attachSession) pollLoop() {
 			if err := a.writeJSONFrame(sessionDirEvent{Type: "session_dir", Dir: snap.Dir}); err != nil {
 				a.cancel()
 				return
+			}
+		}
+
+		for _, win := range snap.Windows {
+			if win.Active {
+				activeKey := win.ID + ":" + win.ActivePaneID
+				if lastActiveWindowKey != "" && activeKey != lastActiveWindowKey {
+					a.invalidateScrollbackHash()
+				}
+				lastActiveWindowKey = activeKey
+				break
 			}
 		}
 
@@ -637,6 +777,9 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if err != nil {
 			return err
 		}
+		if a.checkAndUpdateScrollbackHash(snap, ctrl.Force) {
+			return a.writeTextRaw([]byte(`{"type":"scrollback","unchanged":true}`))
+		}
 		payload, err := marshalScrollbackEvent(scrollbackEvent{
 			Type:         "scrollback",
 			Data:         snap.Data,
@@ -668,6 +811,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 
 	case "fit_screen":
 		a.markActive()
+		a.invalidateScrollbackHash()
 		a.sizeMu.Lock()
 		cols, rows := a.cols, a.rows
 		if ctrl.Cols >= 10 && ctrl.Cols <= 500 {
@@ -691,15 +835,13 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		return a.forcePTYRedraw(cols, rows)
 
 	case "select_window":
-		if err := a.server.tmux.SelectWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
+		a.invalidateScrollbackHash()
+		if err := a.server.tmux.SelectWindowAndClearSizeOverride(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index, !a.readOnly); err != nil {
 			return err
 		}
 		if paneID := strings.TrimSpace(ctrl.PaneID); paneID != "" {
 			// Best-effort pane focus: if the pane already exited, keep the window switch successful.
 			_ = a.server.tmux.SelectPane(ctrlCtx, a.sessionID, paneID)
-		}
-		if !a.readOnly {
-			_ = a.server.tmux.ClearWindowLocalSizeOverride(ctrlCtx, a.sessionID)
 		}
 		a.sizeMu.Lock()
 		cols, rows := a.cols, a.rows
@@ -714,6 +856,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if a.readOnly {
 			return errors.New("runneld is running in read-only mode")
 		}
+		a.invalidateScrollbackHash()
 		if err := a.server.tmux.NewWindow(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
 			return err
 		}
@@ -724,6 +867,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if a.readOnly {
 			return errors.New("runneld is running in read-only mode")
 		}
+		a.invalidateScrollbackHash()
 		if err := a.server.tmux.CloseWindow(ctrlCtx, a.sessionID, ctrl.ID, ctrl.Index); err != nil {
 			return err
 		}
@@ -754,6 +898,7 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if a.readOnly {
 			return errors.New("runneld is running in read-only mode")
 		}
+		a.invalidateScrollbackHash()
 		if err := a.server.tmux.CloseActivePane(ctrlCtx, a.sessionID, ctrl.ID); err != nil {
 			return err
 		}

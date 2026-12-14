@@ -2,9 +2,11 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1164,5 +1166,128 @@ func TestUnitHardeningHealthScrollbackEventsAndTailscaleBind(t *testing.T) {
 	resolved, err := resolveTailscaleBindAddr(context.Background(), ":8080", fakeTS)
 	if err != nil || resolved != "100.100.1.2:8080" {
 		t.Fatalf("expected 100.100.1.2:8080, got %q err=%v", resolved, err)
+	}
+}
+
+func TestUnitGzipMiddlewareAndScrollbackHash(t *testing.T) {
+	const token = "gzip-test-secret-token-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	// 1. Large file read compresses with gzip when Accept-Encoding: gzip is sent.
+	tmpDir := t.TempDir()
+	largePath := filepath.Join(tmpDir, "big.txt")
+	largeContent := strings.Repeat("func runnelPerformanceCheck() { return 42 }\n", 200)
+	if err := os.WriteFile(largePath, []byte(largeContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/fs/file?path="+url.QueryEscape(largePath), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	if rec.Body.Len() >= len(largeContent)/2 {
+		t.Fatalf("expected significant gzip compression, raw=%d compressed=%d", len(largeContent), rec.Body.Len())
+	}
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip reader failed: %v", err)
+	}
+	defer gr.Close()
+	decompressed, err := io.ReadAll(gr)
+	if err != nil {
+		t.Fatalf("gzip read failed: %v", err)
+	}
+	var fileResp FileReadResponse
+	if err := json.Unmarshal(decompressed, &fileResp); err != nil {
+		t.Fatalf("decode gunzipped JSON: %v", err)
+	}
+	if fileResp.Content != largeContent {
+		t.Fatalf("decompressed content mismatch")
+	}
+
+	// 2. Small /health response stays uncompressed even when client accepts gzip.
+	smallReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	smallReq.Header.Set("Accept-Encoding", "gzip")
+	smallRec := httptest.NewRecorder()
+	handler.ServeHTTP(smallRec, smallReq)
+	if smallRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", smallRec.Code)
+	}
+	if smallRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected small response to stay uncompressed, got %q", smallRec.Header().Get("Content-Encoding"))
+	}
+
+	// 3. Scrollback hash deduplication skips unchanged captures unless forced or invalidated.
+	as := &attachSession{}
+	snap := ScrollbackSnapshot{Data: "line 1\nline 2", HistoryLines: 12, Alternate: false}
+	if as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("first capture should not be reported unchanged")
+	}
+	if !as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("identical capture should be reported unchanged")
+	}
+	if as.checkAndUpdateScrollbackHash(snap, true) {
+		t.Fatalf("forced capture must bypass unchanged cache")
+	}
+	as.invalidateScrollbackHash()
+	if as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("invalidated capture must not be reported unchanged")
+	}
+	changed := ScrollbackSnapshot{Data: "line 1\nline 2\nline 3", HistoryLines: 13, Alternate: false}
+	if as.checkAndUpdateScrollbackHash(changed, false) {
+		t.Fatalf("modified scrollback should not be reported unchanged")
+	}
+}
+
+func TestUnitGitStatusSummaryMode(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "a.txt")
+	run("commit", "-m", "initial")
+	if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "git-summary-test-token-12345678"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	req := httptest.NewRequest(http.MethodGet, "/git/status?path="+url.QueryEscape(repo)+"&summary=1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp GitStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.IsRepo || resp.Branch != "main" || len(resp.Untracked) != 1 {
+		t.Fatalf("unexpected summary response: %+v", resp)
+	}
+	if len(resp.RecentCommits) != 0 {
+		t.Fatalf("summary mode should omit recent commits, got %d", len(resp.RecentCommits))
 	}
 }
