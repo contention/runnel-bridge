@@ -2,8 +2,11 @@ package main
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -1059,5 +1062,267 @@ func TestUnitGitBranchDivergenceUpstreamStateAndFetch(t *testing.T) {
 	}
 	if stResp.AheadBase == nil || *stResp.AheadBase != 1 || stResp.BehindBase == nil || *stResp.BehindBase != 1 {
 		t.Fatalf("expected +1 -1 base divergence on /git/status, got %+v", stResp)
+	}
+}
+
+func TestUnitHardeningHealthScrollbackEventsAndTailscaleBind(t *testing.T) {
+	// 1. Unauthenticated /health must NOT leak unread_notifications and must set security headers.
+	srv := NewServer(NewTmuxClient("unused"), "unit-test-token-value-1234567890")
+	srv.notifications.Create(createNotificationRequest{
+		Session: "dev",
+		Kind:    "permission",
+		Title:   "Secret prompt",
+		Source:  "hook",
+	})
+	handler := srv.Handler()
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	req.TLS = &tls.ConnectionState{}
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), "unread_notifications") {
+		t.Fatalf("unauthenticated /health leaked unread_notifications: %s", rec.Body.String())
+	}
+	if rec.Header().Get("X-Frame-Options") != "DENY" ||
+		rec.Header().Get("Referrer-Policy") != "no-referrer" ||
+		rec.Header().Get("Strict-Transport-Security") == "" {
+		t.Fatalf("expected security + HSTS headers, got %v", rec.Header())
+	}
+
+	// 2. marshalScrollbackEvent bounds JSON size even with heavy ANSI escapes (\x1b -> \u001b)
+	//    while preserving valid UTF-8 and keeping the newest bottom lines intact.
+	var sb strings.Builder
+	for i := 0; i < 400; i++ {
+		sb.WriteString("\x1b[38;2;64;219;128m😀 line ")
+		sb.WriteString(strconv.Itoa(i))
+		sb.WriteString("\x1b[0m\n")
+	}
+	sb.WriteString("FINAL_BOTTOM_LINE")
+	payload, err := marshalScrollbackEvent(scrollbackEvent{
+		Type:         "scrollback",
+		Data:         sb.String(),
+		HistoryLines: 400,
+		Alternate:    false,
+	}, 2048)
+	if err != nil {
+		t.Fatalf("marshalScrollbackEvent failed: %v", err)
+	}
+	if len(payload) > 2048 {
+		t.Fatalf("expected marshaled scrollback <= 2048 bytes, got %d", len(payload))
+	}
+	var decoded scrollbackEvent
+	if err := json.Unmarshal(payload, &decoded); err != nil {
+		t.Fatalf("failed to unmarshal bounded scrollback: %v", err)
+	}
+	if !utf8.ValidString(decoded.Data) {
+		t.Fatalf("expected valid UTF-8 after scrollback trimming")
+	}
+	if !strings.HasSuffix(decoded.Data, "FINAL_BOTTOM_LINE") {
+		t.Fatalf("expected newest bottom line to be preserved, got tail: %q", decoded.Data[max(0, len(decoded.Data)-40):])
+	}
+
+	// 3. registerEventClient evicts previous /events stream for the same clientID and cleans up.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	unreg1 := srv.registerEventClient("iphone-abc", cancel1)
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	unreg2 := srv.registerEventClient("iphone-abc", cancel2)
+	if ctx1.Err() == nil {
+		t.Fatalf("expected first /events context to be cancelled when same client_id reconnects")
+	}
+	if ctx2.Err() != nil {
+		t.Fatalf("expected second /events context to remain active")
+	}
+	unreg1() // Must not remove ctx2's registration.
+	srv.clientsMu.Lock()
+	_, stillRegistered := srv.eventClients["iphone-abc"]
+	srv.clientsMu.Unlock()
+	if !stillRegistered {
+		t.Fatalf("stale unregister removed newer event client registration")
+	}
+	unreg2()
+	srv.clientsMu.Lock()
+	_, existsAfterUnreg := srv.eventClients["iphone-abc"]
+	srv.clientsMu.Unlock()
+	if existsAfterUnreg {
+		t.Fatalf("expected eventClients map entry to be deleted after unregister")
+	}
+
+	// 4. Tailscale bind classification and resolution.
+	if !isTailscaleBindAddr("100.64.1.2:7681") || !isTailscaleBindAddr("[fd7a:115c:a1e0::1]:7681") {
+		t.Fatalf("expected Tailscale IPv4 and IPv6 addresses to be recognized")
+	}
+	if isTailscaleBindAddr("0.0.0.0:7681") || isTailscaleBindAddr("192.168.1.5:7681") || isTailscaleBindAddr("8.8.8.8:7681") {
+		t.Fatalf("non-Tailscale addresses must not be classified as Tailscale bind addresses")
+	}
+	fakeTS := &TailscaleClient{
+		findBinary: func() (string, error) { return "/usr/bin/tailscale", nil },
+		runCmd: func(ctx context.Context, bin string, args ...string) (string, string, error) {
+			return `{"BackendState":"Running","Self":{"TailscaleIPs":["fd7a:115c:a1e0::1","100.100.1.2"]}}`, "", nil
+		},
+	}
+	resolved, err := resolveTailscaleBindAddr(context.Background(), ":8080", fakeTS)
+	if err != nil || resolved != "100.100.1.2:8080" {
+		t.Fatalf("expected 100.100.1.2:8080, got %q err=%v", resolved, err)
+	}
+}
+
+func TestUnitGzipMiddlewareAndScrollbackHash(t *testing.T) {
+	const token = "gzip-test-secret-token-1234567890"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	// 1. Large file read compresses with gzip when Accept-Encoding: gzip is sent.
+	tmpDir := t.TempDir()
+	largePath := filepath.Join(tmpDir, "big.txt")
+	largeContent := strings.Repeat("func runnelPerformanceCheck() { return 42 }\n", 200)
+	if err := os.WriteFile(largePath, []byte(largeContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/fs/file?path="+url.QueryEscape(largePath), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Accept-Encoding", "gzip")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if rec.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", rec.Header().Get("Content-Encoding"))
+	}
+	if rec.Body.Len() >= len(largeContent)/2 {
+		t.Fatalf("expected significant gzip compression, raw=%d compressed=%d", len(largeContent), rec.Body.Len())
+	}
+	gr, err := gzip.NewReader(rec.Body)
+	if err != nil {
+		t.Fatalf("gzip reader failed: %v", err)
+	}
+	defer gr.Close()
+	decompressed, err := io.ReadAll(gr)
+	if err != nil {
+		t.Fatalf("gzip read failed: %v", err)
+	}
+	var fileResp FileReadResponse
+	if err := json.Unmarshal(decompressed, &fileResp); err != nil {
+		t.Fatalf("decode gunzipped JSON: %v", err)
+	}
+	if fileResp.Content != largeContent {
+		t.Fatalf("decompressed content mismatch")
+	}
+
+	// 2. Small /health response stays uncompressed even when client accepts gzip.
+	smallReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	smallReq.Header.Set("Accept-Encoding", "gzip")
+	smallRec := httptest.NewRecorder()
+	handler.ServeHTTP(smallRec, smallReq)
+	if smallRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /health, got %d", smallRec.Code)
+	}
+	if smallRec.Header().Get("Content-Encoding") != "" {
+		t.Fatalf("expected small response to stay uncompressed, got %q", smallRec.Header().Get("Content-Encoding"))
+	}
+
+	// 3. Scrollback hash deduplication skips unchanged captures unless forced or invalidated.
+	as := &attachSession{}
+	snap := ScrollbackSnapshot{Data: "line 1\nline 2", HistoryLines: 12, Alternate: false}
+	if as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("first capture should not be reported unchanged")
+	}
+	if !as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("identical capture should be reported unchanged")
+	}
+	if as.checkAndUpdateScrollbackHash(snap, true) {
+		t.Fatalf("forced capture must bypass unchanged cache")
+	}
+	as.invalidateScrollbackHash()
+	if as.checkAndUpdateScrollbackHash(snap, false) {
+		t.Fatalf("invalidated capture must not be reported unchanged")
+	}
+	changed := ScrollbackSnapshot{Data: "line 1\nline 2\nline 3", HistoryLines: 13, Alternate: false}
+	if as.checkAndUpdateScrollbackHash(changed, false) {
+		t.Fatalf("modified scrollback should not be reported unchanged")
+	}
+}
+
+func TestUnitGitStatusSummaryMode(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git not installed")
+	}
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", repo}, args...)...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v: %s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	run("config", "user.email", "test@example.com")
+	run("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repo, "a.txt"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", "a.txt")
+	run("commit", "-m", "initial")
+	if err := os.WriteFile(filepath.Join(repo, "untracked.txt"), []byte("new\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	const token = "git-summary-test-token-12345678"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	req := httptest.NewRequest(http.MethodGet, "/git/status?path="+url.QueryEscape(repo)+"&summary=1", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp GitStatusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if !resp.IsRepo || resp.Branch != "main" || len(resp.Untracked) != 1 {
+		t.Fatalf("unexpected summary response: %+v", resp)
+	}
+	if len(resp.RecentCommits) != 0 {
+		t.Fatalf("summary mode should omit recent commits, got %d", len(resp.RecentCommits))
+	}
+}
+
+func TestUnitTmuxClientFeaturesAndPTYCoalescing(t *testing.T) {
+	supported := []string{"tmux 3.2", "tmux 3.2a", "tmux 3.4", "tmux 3.8", "tmux next-3.5", "tmux master", "tmux 4.0"}
+	for _, v := range supported {
+		if !tmuxSupportsClientFeatures(v) {
+			t.Fatalf("expected %q to support -T features", v)
+		}
+	}
+	unsupported := []string{"", "tmux 2.9a", "tmux 3.0a", "tmux 3.1c", "invalid"}
+	for _, v := range unsupported {
+		if tmuxSupportsClientFeatures(v) {
+			t.Fatalf("expected %q NOT to support -T features", v)
+		}
+	}
+
+	if !shouldFastPathPTYChunk([]byte("a")) || !shouldFastPathPTYChunk([]byte("\x1b[32mok\x1b[0m")) {
+		t.Fatalf("expected tiny interactive echoes to fast-path")
+	}
+	if shouldFastPathPTYChunk([]byte("\x1b[?1049h\x1b[H\x1b[2J")) {
+		t.Fatalf("clear/alt-screen init chunk must coalesce instead of fast-pathing")
+	}
+	if shouldFastPathPTYChunk([]byte("\x1b[1;41r\x1b[41S\x1b[1;1H\x1b[1;42r\x1b[1;1H")) {
+		t.Fatalf("tmux scroll-up clear chunk must coalesce instead of fast-pathing")
+	}
+	if shouldFastPathPTYChunk(bytes.Repeat([]byte("x"), 128)) {
+		t.Fatalf("128B+ chunks must coalesce")
+	}
+
+	if !isScreenClearChunk([]byte("\x1b[1;41r\x1b[41S\x1b[1;1H")) {
+		t.Fatalf("expected tmux DECSTBM+SU scroll-clear to be detected")
+	}
+	if isScreenClearChunk([]byte("\x1b[32mhello\x1b[0m")) {
+		t.Fatalf("expected normal colored text not to be classified as screen clear")
 	}
 }

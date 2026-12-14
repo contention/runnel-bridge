@@ -93,6 +93,7 @@ func runServer(args []string) {
 	trustProxy := fs.Bool("trust-proxy", false, "Trust X-Forwarded-For / X-Real-IP headers from loopback reverse proxies for rate limiting")
 	disableFunnel := fs.Bool("disable-funnel", false, "Disallow exposing local ports publicly via Tailscale Funnel")
 	disableBellHook := fs.Bool("disable-bell-hook", false, "Disable automatic in-memory tmux alert-bell hook registration")
+	tailscaleOnly := fs.Bool("tailscale-only", envBool("RUNNELD_TAILSCALE_ONLY"), "Bind exclusively to this host's Tailscale IPv4 address instead of all interfaces")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
 		fmt.Fprintf(os.Stderr, "error: unexpected argument %q\n\n", fs.Arg(0))
@@ -142,9 +143,21 @@ func runServer(args []string) {
 		slog.Warn("RUNNELD_TOKEN is shorter than 24 characters; consider using a stronger secret")
 	}
 
+	listenAddr := *addr
+	if *tailscaleOnly {
+		tsCtx, tsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		resolvedAddr, err := resolveTailscaleBindAddr(tsCtx, listenAddr, NewTailscaleClient())
+		tsCancel()
+		if err != nil {
+			slog.Error("failed to resolve Tailscale bind address for --tailscale-only", "err", err)
+			os.Exit(1)
+		}
+		listenAddr = resolvedAddr
+	}
+
 	useTLS := *tlsCert != "" && *tlsKey != ""
-	if !useTLS && !isLoopbackAddr(*addr) {
-		slog.Warn("listening on non-loopback address without TLS; ensure traffic is protected by Tailscale or a trusted VPN", "addr", *addr)
+	if !useTLS && !isLoopbackAddr(listenAddr) && !isTailscaleBindAddr(listenAddr) {
+		slog.Warn("listening on non-loopback address without TLS; ensure traffic is protected by Tailscale or a trusted VPN", "addr", listenAddr)
 	}
 
 	var allowedRoots []string
@@ -171,15 +184,15 @@ func runServer(args []string) {
 		TrustProxy:          *trustProxy,
 		DisableFunnel:       *disableFunnel,
 		DisableAutoBellHook: *disableBellHook,
-		ListenPort:          parseListenPort(*addr),
-		ListenAddr:          *addr,
+		ListenPort:          parseListenPort(listenAddr),
+		ListenAddr:          listenAddr,
 		TokenFile:           *tokenFile,
 		ExecPath:            resolveHookExecutable(nil, nil),
 	})
 	srv.ensureTmuxBellHookAsync()
 
 	httpServer := &http.Server{
-		Addr:              *addr,
+		Addr:              listenAddr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 10 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -194,7 +207,7 @@ func runServer(args []string) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("runneld listening", "version", buildVersion, "addr", *addr, "tls", useTLS, "read_only", *readOnly)
+		slog.Info("runneld listening", "version", buildVersion, "addr", listenAddr, "tls", useTLS, "read_only", *readOnly, "tailscale_only", *tailscaleOnly)
 		var err error
 		if useTLS {
 			err = httpServer.ListenAndServeTLS(*tlsCert, *tlsKey)
@@ -257,6 +270,51 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBool(key string) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	return v == "1" || v == "true" || v == "yes"
+}
+
+func resolveTailscaleBindAddr(ctx context.Context, listenAddr string, ts *TailscaleClient) (string, error) {
+	port := parseListenPort(listenAddr)
+	info := ts.HostInfo(ctx)
+	if !info.Running {
+		if info.Error != "" {
+			return "", errors.New(info.Error)
+		}
+		return "", errors.New("tailscale is not running on this host")
+	}
+	for _, rawIP := range info.TailscaleIPs {
+		ip := net.ParseIP(strings.TrimSpace(rawIP))
+		if v4 := ip.To4(); v4 != nil {
+			return net.JoinHostPort(v4.String(), fmt.Sprintf("%d", port)), nil
+		}
+	}
+	for _, rawIP := range info.TailscaleIPs {
+		if ip := net.ParseIP(strings.TrimSpace(rawIP)); ip != nil {
+			return net.JoinHostPort(ip.String(), fmt.Sprintf("%d", port)), nil
+		}
+	}
+	return "", errors.New("tailscale did not report an IP address for this host")
+}
+
+func isTailscaleBindAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		return false
+	}
+	ip := net.ParseIP(host)
+	if ip == nil {
+		return false
+	}
+	if v4 := ip.To4(); v4 != nil {
+		// Tailscale CGNAT 100.64.0.0/10
+		return v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127
+	}
+	// Tailscale IPv6 ULA fd7a:115c:a1e0::/48
+	return len(ip) == net.IPv6len && ip[0] == 0xfd && ip[1] == 0x7a && ip[2] == 0x11 && ip[3] == 0x5c && ip[4] == 0xa1 && ip[5] == 0xe0
 }
 
 func isLoopbackAddr(addr string) bool {

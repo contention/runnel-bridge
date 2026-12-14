@@ -50,6 +50,10 @@ type savedStatusState struct {
 	prevWindowSize     string
 }
 
+type eventClientEntry struct {
+	cancel context.CancelFunc
+}
+
 type Server struct {
 	tmux          *TmuxClient
 	tailscale     *TailscaleClient
@@ -65,6 +69,7 @@ type Server struct {
 
 	clientsMu      sync.Mutex
 	clientSessions map[string]*attachSession
+	eventClients   map[string]*eventClientEntry
 
 	activeWS      sync.WaitGroup
 	activeWSCount atomic.Int64
@@ -83,6 +88,10 @@ type Server struct {
 
 	bellHookMu        sync.Mutex
 	bellHookCheckedAt atomic.Int64
+
+	// Optional overrides for async permission-prompt verification (used in tests).
+	permissionVerifyDelay time.Duration
+	capturePaneTail       func(ctx context.Context, target string, lines int) (string, error)
 }
 
 func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
@@ -127,6 +136,7 @@ func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {
 		allowedRoots:   resolvedRoots,
 		statusSaves:    make(map[string]*savedStatusState),
 		clientSessions: make(map[string]*attachSession),
+		eventClients:   make(map[string]*eventClientEntry),
 		maxActiveWS:    maxWS,
 	}
 }
@@ -179,6 +189,31 @@ func (s *Server) unregisterClientSession(clientID string, as *attachSession) {
 		delete(s.clientSessions, clientID)
 	}
 	s.clientsMu.Unlock()
+}
+
+// registerEventClient evicts any prior /events stream for the same clientID so rapid
+// mobile network transitions do not accumulate stale event WebSockets.
+func (s *Server) registerEventClient(clientID string, cancel context.CancelFunc) func() {
+	if clientID == "" {
+		return func() {}
+	}
+	entry := &eventClientEntry{cancel: cancel}
+	s.clientsMu.Lock()
+	prev := s.eventClients[clientID]
+	s.eventClients[clientID] = entry
+	s.clientsMu.Unlock()
+
+	if prev != nil {
+		prev.cancel()
+	}
+
+	return func() {
+		s.clientsMu.Lock()
+		if cur, ok := s.eventClients[clientID]; ok && cur == entry {
+			delete(s.eventClients, clientID)
+		}
+		s.clientsMu.Unlock()
+	}
 }
 
 func (s *Server) WaitActiveConnections(ctx context.Context) {
@@ -234,8 +269,7 @@ func (s *Server) acquireHiddenStatus(ctx context.Context, sessionID string) {
 		_ = s.tmux.ClearWindowLocalSizeOverride(ctx, sessionID)
 		return
 	}
-	prevVal, hadLocal, _ := s.tmux.SessionStatusOption(ctx, sessionID)
-	prevWS, hadLocalWS, _ := s.tmux.SessionWindowSizeOption(ctx, sessionID)
+	prevVal, hadLocal, prevWS, hadLocalWS, _ := s.tmux.SessionAttachOptions(ctx, sessionID)
 	st.hadLocal = hadLocal
 	st.prevValue = prevVal
 	st.hadLocalWindowSize = hadLocalWS
@@ -328,19 +362,30 @@ func (s *Server) Handler() http.Handler {
 	authed.HandleFunc("GET /events", s.handleEventsWS)
 
 	mux.Handle("/", requireAuth(s.token, s.cfg.AllowQueryToken, s.cfg.TrustProxy, authed))
-	return mux
+	return withSecurityHeaders(withGzip(mux))
+}
+
+func withSecurityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if r.TLS != nil {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	tmuxOK, tmuxVer := s.checkTmuxCached(r.Context())
 	writeJSON(w, http.StatusOK, HealthResponse{
-		Status:              "ok",
-		Version:             buildVersion,
-		OS:                  runtime.GOOS,
-		Arch:                runtime.GOARCH,
-		TmuxAvailable:       tmuxOK,
-		TmuxVersion:         tmuxVer,
-		UnreadNotifications: s.notifications.UnreadCount(),
+		Status:        "ok",
+		Version:       buildVersion,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		TmuxAvailable: tmuxOK,
+		TmuxVersion:   tmuxVer,
 	})
 }
 
@@ -493,11 +538,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleSessionCWD(w http.ResponseWriter, r *http.Request) {
 	name := r.PathValue("name")
-	if dir, err := s.tmux.SessionDir(r.Context(), name); err == nil && dir != "" {
-		writeJSON(w, http.StatusOK, map[string]string{"dir": dir})
-		return
-	}
-	dir, err := s.tmux.ActivePaneDir(r.Context(), name)
+	dir, err := s.tmux.SessionCWD(r.Context(), name)
 	if err != nil {
 		writeTmuxError(w, err)
 		return
