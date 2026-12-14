@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/binary"
@@ -481,6 +482,47 @@ func (a *attachSession) scrollWorker() {
 	}
 }
 
+var (
+	ansiClearScreen  = []byte("\x1b[2J")
+	ansiAltScreen    = []byte("\x1b[?1049")
+	ansiScrollRegion = []byte("\x1b[1;")
+)
+
+// isScreenClearChunk reports whether chunk contains a full-screen clear, alt-screen switch,
+// or tmux's scroll-up viewport clear (\x1b[1;<rows>r\x1b[<rows>S). Coalescing these briefly
+// merges the blanking sequence with the repaint that arrives milliseconds later into one
+// atomic WebSocket frame so SwiftTerm never renders an intermediate blank screen.
+func isScreenClearChunk(chunk []byte) bool {
+	if bytes.Contains(chunk, ansiClearScreen) || bytes.Contains(chunk, ansiAltScreen) {
+		return true
+	}
+	// Detect tmux's DECSTBM + SU full-screen clear (e.g. "\x1b[1;41r\x1b[41S").
+	if idx := bytes.Index(chunk, ansiScrollRegion); idx >= 0 {
+		rest := chunk[idx+len(ansiScrollRegion):]
+		if rIdx := bytes.Index(rest, []byte("r\x1b[")); rIdx > 0 && rIdx <= 4 {
+			after := rest[rIdx+3:]
+			for i := 0; i < len(after) && i < 5; i++ {
+				if after[i] == 'S' && i > 0 {
+					return true
+				}
+				if after[i] < '0' || after[i] > '9' {
+					break
+				}
+			}
+		}
+	}
+	return false
+}
+
+// shouldFastPathPTYChunk returns true only for small interactive echoes that do not clear
+// or reset the screen.
+func shouldFastPathPTYChunk(chunk []byte) bool {
+	if len(chunk) >= 128 {
+		return false
+	}
+	return !isScreenClearChunk(chunk)
+}
+
 func (a *attachSession) streamPTY() {
 	defer a.cancel()
 
@@ -518,12 +560,13 @@ func (a *attachSession) streamPTY() {
 	}()
 
 	const (
-		coalesceThresholdBytes = 512
-		maxCoalescedBytes      = 32 * 1024
-		coalesceWindow         = 3 * time.Millisecond
+		normalCoalesceBytes = 32 * 1024
+		clearCoalesceBytes  = 64 * 1024
+		coalesceWindow      = 3 * time.Millisecond
+		clearCoalesceWindow = 14 * time.Millisecond
 	)
 
-	batch := make([]byte, 0, maxCoalescedBytes)
+	batch := make([]byte, 0, clearCoalesceBytes)
 	timer := time.NewTimer(coalesceWindow)
 	if !timer.Stop() {
 		select {
@@ -553,8 +596,8 @@ func (a *attachSession) streamPTY() {
 			return
 		}
 
-		// Fast path: small interactive keystroke echo with nothing queued -> flush immediately (0 ms).
-		if len(first) < coalesceThresholdBytes && len(chunkCh) == 0 {
+		// Fast path: tiny interactive keystroke echo with nothing queued and no clear/reset sequences -> 0 ms.
+		if shouldFastPathPTYChunk(first) && len(chunkCh) == 0 {
 			a.markActive()
 			if err := a.writeBinary(first); err != nil {
 				return
@@ -563,10 +606,17 @@ func (a *attachSession) streamPTY() {
 		}
 
 		batch = append(batch[:0], first...)
-		timer.Reset(coalesceWindow)
+		isClear := isScreenClearChunk(first)
+		maxBytes := normalCoalesceBytes
+		if isClear {
+			maxBytes = clearCoalesceBytes
+			timer.Reset(clearCoalesceWindow)
+		} else {
+			timer.Reset(coalesceWindow)
+		}
 
 	coalesceLoop:
-		for len(batch) < maxCoalescedBytes {
+		for len(batch) < maxBytes {
 			select {
 			case more, moreOK := <-chunkCh:
 				if !moreOK {
@@ -582,6 +632,17 @@ func (a *attachSession) streamPTY() {
 					return
 				}
 				batch = append(batch, more...)
+				if !isClear && isScreenClearChunk(more) {
+					isClear = true
+					maxBytes = clearCoalesceBytes
+					if !timer.Stop() {
+						select {
+						case <-timer.C:
+						default:
+						}
+					}
+					timer.Reset(clearCoalesceWindow)
+				}
 			case <-timer.C:
 				break coalesceLoop
 			case <-a.ctx.Done():

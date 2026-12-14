@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -250,5 +251,66 @@ func TestNotificationsHTTPAndEventsWS(t *testing.T) {
 	}
 	if err := json.Unmarshal(rawAck, &ackEvent); err != nil || ackEvent.Type != "ack" || len(ackEvent.IDs) != 1 || ackEvent.IDs[0] != event.Notification.ID {
 		t.Fatalf("unexpected ack frame: %s (err=%v)", string(rawAck), err)
+	}
+}
+
+func TestVerifyPanePermissionSuppressesAutoApprovedCommands(t *testing.T) {
+	const token = "verify-perm-test-token-123456789"
+	var mu sync.Mutex
+	var paneOutput string
+	setPane := func(s string) {
+		mu.Lock()
+		paneOutput = s
+		mu.Unlock()
+	}
+
+	srv := NewServer(NewTmuxClient("unused"), token)
+	srv.permissionVerifyDelay = 15 * time.Millisecond
+	srv.capturePaneTail = func(ctx context.Context, target string, lines int) (string, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		return paneOutput, nil
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	post := func(body string) int {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/notifications", bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatalf("POST /notifications failed: %v", err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+
+	// 1. Auto-approved command: pane is actively working (even with "Esc to cancel") -> suppressed.
+	setPane("● Running go test ./...\n  Working through checklist (2/4)\n  Esc to cancel\n")
+	if code := post(`{"session":"dev","window_id":"@1","pane_id":"%3","kind":"permission","agent":"agy","title":"Antigravity: Approval requested","body":"go test ./...","source":"hook","verify_pane_permission":true}`); code != http.StatusNoContent {
+		t.Fatalf("expected 204 for deferred verification, got %d", code)
+	}
+	time.Sleep(60 * time.Millisecond)
+	if got := srv.notifications.UnreadCount(); got != 0 {
+		t.Fatalf("expected auto-approved agy command to emit 0 notifications, got %d", got)
+	}
+
+	// 2. Real approval prompt waiting on pane -> emitted after verification delay.
+	setPane("Run command outside sandbox:\n  git push origin main\n  1. Allow once\n  2. Always allow\n  3. Deny\n")
+	if code := post(`{"session":"dev","window_id":"@1","pane_id":"%3","kind":"permission","agent":"agy","title":"Antigravity: Approval requested","body":"git push origin main","source":"hook","verify_pane_permission":true}`); code != http.StatusNoContent {
+		t.Fatalf("expected 204 for deferred verification, got %d", code)
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if srv.notifications.UnreadCount() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	items := srv.notifications.List(true)
+	if len(items) != 1 || items[0].Kind != "permission" || items[0].Body != "git push origin main" {
+		t.Fatalf("expected verified permission notification, got %+v", items)
 	}
 }

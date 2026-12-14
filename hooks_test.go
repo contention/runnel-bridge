@@ -97,6 +97,18 @@ func TestClassifyBellPaneOutput(t *testing.T) {
 			t.Fatalf("expected question in body, got %q", body)
 		}
 	})
+
+	t.Run("working footer with esc to cancel is not misclassified as permission", func(t *testing.T) {
+		pane := strings.Join([]string{
+			"● Running unit tests (3/5)...",
+			"  xcodebuild test -scheme Runnel",
+			"  Working · Esc to cancel",
+		}, "\n")
+		kind, _, _ := classifyBellPaneOutput(pane, "agy", "")
+		if kind == "permission" {
+			t.Fatalf("expected working pane with 'Esc to cancel' NOT to be classified as permission, got %q", kind)
+		}
+	})
 }
 
 func TestApplyClaudeCodexAndGeminiHookPayloads(t *testing.T) {
@@ -202,13 +214,13 @@ func TestApplyAgyHookPayload(t *testing.T) {
 		t.Fatalf("unexpected ask_question payload: %+v", askReq)
 	}
 
-	// 5. PreToolUse run_command with BypassSandbox: true -> permission with command line.
+	// 5. PreToolUse run_command with BypassSandbox: true -> permission requiring pane verification.
 	bypassReq := createNotificationRequest{Agent: "agy", Source: "hook"}
 	bypassPayload := `{"hookEventName":"PreToolUse","toolCall":{"name":"run_command","args":{"CommandLine":"git push origin main","BypassSandbox":true}}}`
 	if applyAgyHookPayload([]byte(bypassPayload), &bypassReq) {
 		t.Fatalf("expected BypassSandbox run_command not to be skipped")
 	}
-	if bypassReq.Kind != "permission" || bypassReq.Title != "Antigravity: Approval requested" || bypassReq.Body != "git push origin main" {
+	if bypassReq.Kind != "permission" || bypassReq.Title != "Antigravity: Approval requested" || bypassReq.Body != "git push origin main" || !bypassReq.VerifyPanePermission {
 		t.Fatalf("unexpected BypassSandbox payload: %+v", bypassReq)
 	}
 

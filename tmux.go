@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -94,6 +95,9 @@ type SessionSnapshot struct {
 type TmuxClient struct {
 	Binary     string
 	SocketName string
+
+	featuresOnce sync.Once
+	hasFeatures  bool
 }
 
 func NewTmuxClient(socketName string) *TmuxClient {
@@ -151,18 +155,71 @@ func (c *TmuxClient) runLimited(ctx context.Context, maxOut int, args ...string)
 	return stdout.String(), stderr.String(), err
 }
 
+// tmuxSupportsClientFeatures reports whether a `tmux -V` string represents tmux 3.2+,
+// which added the top-level `-T features` client flag (including DECSET 2026 `sync`).
+func tmuxSupportsClientFeatures(version string) bool {
+	s := strings.ToLower(strings.TrimSpace(version))
+	if s == "" {
+		return false
+	}
+	s = strings.TrimPrefix(s, "tmux")
+	s = strings.TrimSpace(s)
+	if strings.Contains(s, "master") {
+		return true
+	}
+	s = strings.TrimPrefix(s, "next-")
+	parts := strings.SplitN(s, ".", 2)
+	if len(parts) < 2 {
+		return false
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return false
+	}
+	minorStr := parts[1]
+	end := 0
+	for end < len(minorStr) && minorStr[end] >= '0' && minorStr[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return false
+	}
+	minor, err := strconv.Atoi(minorStr[:end])
+	if err != nil {
+		return false
+	}
+	return major > 3 || (major == 3 && minor >= 2)
+}
+
+// SupportsClientFeatures reports whether the installed tmux supports `-T features` (tmux 3.2+).
+func (c *TmuxClient) SupportsClientFeatures(ctx context.Context) bool {
+	c.featuresOnce.Do(func() {
+		checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		ok, ver, _ := c.CheckAvailable(checkCtx)
+		c.hasFeatures = ok && tmuxSupportsClientFeatures(ver)
+	})
+	return c.hasFeatures
+}
+
 // AttachCommand builds the exec.Cmd used to attach a PTY to a tmux session.
 func (c *TmuxClient) AttachCommand(ctx context.Context, sessionRef string, readOnly bool) (*exec.Cmd, error) {
 	target, err := sessionTarget(sessionRef)
 	if err != nil {
 		return nil, err
 	}
-	args := []string{"attach-session"}
-	if readOnly {
-		args = append(args, "-r")
+	cmdArgs := c.baseArgs()
+	if c.SupportsClientFeatures(ctx) {
+		// Advertise 24-bit color (`RGB`) and OSC 8 hyperlinks; tmux 3.8+ negotiates
+		// DECSET 2026 synchronized output dynamically via DECRQM (?2026$p).
+		cmdArgs = append(cmdArgs, "-T", "RGB,hyperlinks")
 	}
-	args = append(args, "-t", target)
-	cmd := exec.CommandContext(ctx, c.Binary, c.baseArgs(args...)...)
+	cmdArgs = append(cmdArgs, "attach-session")
+	if readOnly {
+		cmdArgs = append(cmdArgs, "-r")
+	}
+	cmdArgs = append(cmdArgs, "-t", target)
+	cmd := exec.CommandContext(ctx, c.Binary, cmdArgs...)
 	return cmd, nil
 }
 

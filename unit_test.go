@@ -1291,3 +1291,38 @@ func TestUnitGitStatusSummaryMode(t *testing.T) {
 		t.Fatalf("summary mode should omit recent commits, got %d", len(resp.RecentCommits))
 	}
 }
+
+func TestUnitTmuxClientFeaturesAndPTYCoalescing(t *testing.T) {
+	supported := []string{"tmux 3.2", "tmux 3.2a", "tmux 3.4", "tmux 3.8", "tmux next-3.5", "tmux master", "tmux 4.0"}
+	for _, v := range supported {
+		if !tmuxSupportsClientFeatures(v) {
+			t.Fatalf("expected %q to support -T features", v)
+		}
+	}
+	unsupported := []string{"", "tmux 2.9a", "tmux 3.0a", "tmux 3.1c", "invalid"}
+	for _, v := range unsupported {
+		if tmuxSupportsClientFeatures(v) {
+			t.Fatalf("expected %q NOT to support -T features", v)
+		}
+	}
+
+	if !shouldFastPathPTYChunk([]byte("a")) || !shouldFastPathPTYChunk([]byte("\x1b[32mok\x1b[0m")) {
+		t.Fatalf("expected tiny interactive echoes to fast-path")
+	}
+	if shouldFastPathPTYChunk([]byte("\x1b[?1049h\x1b[H\x1b[2J")) {
+		t.Fatalf("clear/alt-screen init chunk must coalesce instead of fast-pathing")
+	}
+	if shouldFastPathPTYChunk([]byte("\x1b[1;41r\x1b[41S\x1b[1;1H\x1b[1;42r\x1b[1;1H")) {
+		t.Fatalf("tmux scroll-up clear chunk must coalesce instead of fast-pathing")
+	}
+	if shouldFastPathPTYChunk(bytes.Repeat([]byte("x"), 128)) {
+		t.Fatalf("128B+ chunks must coalesce")
+	}
+
+	if !isScreenClearChunk([]byte("\x1b[1;41r\x1b[41S\x1b[1;1H")) {
+		t.Fatalf("expected tmux DECSTBM+SU scroll-clear to be detected")
+	}
+	if isScreenClearChunk([]byte("\x1b[32mhello\x1b[0m")) {
+		t.Fatalf("expected normal colored text not to be classified as screen clear")
+	}
+}

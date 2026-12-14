@@ -88,6 +88,10 @@ type Server struct {
 
 	bellHookMu        sync.Mutex
 	bellHookCheckedAt atomic.Int64
+
+	// Optional overrides for async permission-prompt verification (used in tests).
+	permissionVerifyDelay time.Duration
+	capturePaneTail       func(ctx context.Context, target string, lines int) (string, error)
 }
 
 func NewServer(tmux *TmuxClient, token string, cfgs ...ServerConfig) *Server {

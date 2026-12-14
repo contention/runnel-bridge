@@ -55,8 +55,9 @@ type createNotificationRequest struct {
 	Title      string `json:"title,omitempty"`
 	Body       string `json:"body,omitempty"`
 	Source     string `json:"source,omitempty"`
-	Command    string `json:"command,omitempty"`
-	Force      bool   `json:"force,omitempty"`
+	Command              string `json:"command,omitempty"`
+	Force                bool   `json:"force,omitempty"`
+	VerifyPanePermission bool   `json:"verify_pane_permission,omitempty"`
 }
 
 type ackNotificationsRequest struct {
@@ -271,6 +272,9 @@ func (st *NotificationStore) Create(req createNotificationRequest) (Notification
 			return Notification{}, false
 		}
 		st.lastBellAt[key] = now
+		if kind == "permission" {
+			st.lastPermHookAt[key] = now
+		}
 	} else if source == "hook" {
 		if kind == "permission" && !req.Force {
 			if lastPerm, ok := st.lastPermHookAt[key]; ok && now.Sub(lastPerm) < hookBellSuppressionWindow {
@@ -551,12 +555,60 @@ func (s *Server) handleCreateNotification(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if req.VerifyPanePermission {
+		// Defer emitting permission alerts that originate from PreToolUse hooks (e.g. agy)
+		// until we verify the pane is actually blocked on an interactive approval prompt.
+		// Respond 204 immediately so the agent's synchronous hook never stalls.
+		go s.verifyAndCreatePermissionNotification(req)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+
 	created, accepted := s.notifications.Create(req)
 	if !accepted {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
 	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) verifyAndCreatePermissionNotification(req createNotificationRequest) {
+	target := strings.TrimSpace(req.PaneID)
+	if target == "" {
+		target = strings.TrimSpace(req.WindowID)
+	}
+	if target == "" {
+		return
+	}
+
+	delay := s.permissionVerifyDelay
+	if delay <= 0 {
+		delay = 1200 * time.Millisecond
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	<-timer.C
+
+	capture := s.capturePaneTail
+	if capture == nil {
+		if s.tmux == nil {
+			return
+		}
+		capture = s.tmux.CapturePaneTail
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+	defer cancel()
+	paneText, err := capture(ctx, target, 20)
+	if err != nil {
+		return
+	}
+	if !isPermissionPrompt(tailNonEmptyLines(paneText, 10)) {
+		return
+	}
+
+	req.VerifyPanePermission = false
+	_, _ = s.notifications.Create(req)
 }
 
 func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
@@ -1254,6 +1306,10 @@ func applyAgyHookPayload(raw []byte, req *createNotificationRequest) (skip bool)
 			if !bypass {
 				return true
 			}
+			// Antigravity invokes PreToolUse before checking its own "Always Allow" cache,
+			// so ask runneld to confirm the pane is actually waiting on an approval prompt
+			// before surfacing a permission notification.
+			req.VerifyPanePermission = true
 			if req.Kind == "" {
 				req.Kind = "permission"
 			}
