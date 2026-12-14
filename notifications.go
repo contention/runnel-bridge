@@ -590,6 +590,11 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.releaseWSSlot()
 
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	if len(clientID) > 128 {
+		clientID = clientID[:128]
+	}
+
 	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 		InsecureSkipVerify: true, // Origin validated above; route protected by bearer auth.
 	})
@@ -598,9 +603,16 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer conn.CloseNow()
+	conn.SetReadLimit(16 << 10)
+
+	s.activeWS.Add(1)
+	defer s.activeWS.Done()
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
+
+	unregisterClient := s.registerEventClient(clientID, cancel)
+	defer unregisterClient()
 
 	s.ensureTmuxBellHookAsync()
 
@@ -653,6 +665,7 @@ func (s *Server) handleEventsWS(w http.ResponseWriter, r *http.Request) {
 	for {
 		select {
 		case <-ctx.Done():
+			_ = conn.Close(websocket.StatusGoingAway, "closing")
 			return
 		case <-keepaliveTicker.C:
 			pingCtx, pingCancel := context.WithTimeout(ctx, 5*time.Second)

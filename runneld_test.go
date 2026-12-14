@@ -210,8 +210,9 @@ func TestRunneldEndToEnd(t *testing.T) {
 	// Send resize control message.
 	sendJSON(t, ctx, conn, map[string]any{"type": "resize", "cols": 100, "rows": 30})
 
-	// Send a command over binary frame and confirm output comes back.
-	if err := conn.Write(ctx, websocket.MessageBinary, []byte("seq 1 60; echo RUNNELD_E2E_OK\r")); err != nil {
+	// Send a command over binary frame and confirm output comes back (split the sentinel
+	// so waitOutputContaining matches executed output rather than the shell's input echo).
+	if err := conn.Write(ctx, websocket.MessageBinary, []byte("seq 1 60; printf 'RUNNELD_E2E_%s\\n' OK\r")); err != nil {
 		t.Fatalf("failed to write terminal input: %v", err)
 	}
 	waitOutputContaining(t, binCh, "RUNNELD_E2E_OK")

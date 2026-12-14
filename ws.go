@@ -16,9 +16,17 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/coder/websocket"
 	"github.com/creack/pty"
+)
+
+const (
+	// Keep marshaled scrollback JSON frames comfortably below iOS's 8 MB WebSocket frame limit
+	// even when ANSI escape sequences (\x1b -> \u001b) expand up to 6x in JSON.
+	maxScrollbackJSONBytes = 3 * 1024 * 1024
+	scrollbackWriteTimeout = 15 * time.Second
 )
 
 // clientControlMessage represents JSON commands sent from the iOS app over WebSocket text frames.
@@ -114,6 +122,7 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 		server:      s,
 		sessionID:   sessionID,
 		initialName: sessionName,
+		currentName: sessionName,
 		clientID:    clientID,
 		readOnly:    s.cfg.ReadOnly,
 		conn:        conn,
@@ -175,6 +184,9 @@ func (s *Server) handleAttach(w http.ResponseWriter, r *http.Request) {
 	defer stopAfter()
 
 	as.run()
+	if r.Context().Err() != nil {
+		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
+	}
 }
 
 func startPTYWithSize(cmd *exec.Cmd, cols, rows uint16) (*os.File, string, error) {
@@ -221,6 +233,9 @@ type attachSession struct {
 	ptmx      *os.File
 	slaveTTY  string
 	ptyClosed bool
+
+	nameMu      sync.Mutex
+	currentName string
 
 	sizeMu sync.Mutex
 	cols   uint16
@@ -330,11 +345,27 @@ func (a *attachSession) writeJSONFrame(v any) error {
 }
 
 func (a *attachSession) writeTextRaw(payload []byte) error {
+	return a.writeTextRawWithTimeout(payload, 5*time.Second)
+}
+
+func (a *attachSession) writeTextRawWithTimeout(payload []byte, timeout time.Duration) error {
 	a.writeMu.Lock()
 	defer a.writeMu.Unlock()
-	writeCtx, writeCancel := context.WithTimeout(a.ctx, 5*time.Second)
+	writeCtx, writeCancel := context.WithTimeout(a.ctx, timeout)
 	defer writeCancel()
 	return a.conn.Write(writeCtx, websocket.MessageText, payload)
+}
+
+func (a *attachSession) getSessionName() string {
+	a.nameMu.Lock()
+	defer a.nameMu.Unlock()
+	return a.currentName
+}
+
+func (a *attachSession) setSessionName(name string) {
+	a.nameMu.Lock()
+	a.currentName = name
+	a.nameMu.Unlock()
 }
 
 func (a *attachSession) triggerRefresh() {
@@ -458,7 +489,10 @@ func (a *attachSession) pollLoop() {
 		lastRaw = raw
 
 		if snap.Name != "" && snap.Name != lastSessionName {
+			oldName := lastSessionName
 			lastSessionName = snap.Name
+			a.setSessionName(snap.Name)
+			a.server.notifications.RenameSession(oldName, snap.Name)
 			if err := a.writeJSONFrame(sessionRenamedEvent{Type: "session_renamed", Name: snap.Name}); err != nil {
 				a.cancel()
 				return
@@ -603,12 +637,16 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if err != nil {
 			return err
 		}
-		return a.writeJSONFrame(scrollbackEvent{
+		payload, err := marshalScrollbackEvent(scrollbackEvent{
 			Type:         "scrollback",
 			Data:         snap.Data,
 			HistoryLines: snap.HistoryLines,
 			Alternate:    snap.Alternate,
-		})
+		}, maxScrollbackJSONBytes)
+		if err != nil {
+			return err
+		}
+		return a.writeTextRawWithTimeout(payload, scrollbackWriteTimeout)
 
 	case "resize":
 		if ctrl.Cols < 10 || ctrl.Rows < 3 || ctrl.Cols > 500 || ctrl.Rows > 200 {
@@ -726,8 +764,14 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 		if a.readOnly {
 			return errors.New("runneld is running in read-only mode")
 		}
-		if err := a.server.tmux.RenameSession(ctrlCtx, a.sessionID, ctrl.Name); err != nil {
+		oldName := a.getSessionName()
+		newName := strings.TrimSpace(ctrl.Name)
+		if err := a.server.tmux.RenameSession(ctrlCtx, a.sessionID, newName); err != nil {
 			return err
+		}
+		if newName != "" {
+			a.setSessionName(newName)
+			a.server.notifications.RenameSession(oldName, newName)
 		}
 		a.triggerRefresh()
 		return nil
@@ -754,6 +798,60 @@ func (a *attachSession) handleControlMessage(ctrl clientControlMessage) error {
 	default:
 		return errors.New("unknown control message type")
 	}
+}
+
+// marshalScrollbackEvent marshals ev and, if JSON escaping (e.g. ANSI ESC -> \u001b)
+// pushes the frame past maxJSONBytes, trims the oldest leading lines on a clean UTF-8
+// newline boundary so the newest bottom lines stay aligned 1:1 with the live terminal.
+func marshalScrollbackEvent(ev scrollbackEvent, maxJSONBytes int) ([]byte, error) {
+	payload, err := json.Marshal(ev)
+	if err != nil || maxJSONBytes <= 0 || len(payload) <= maxJSONBytes {
+		return payload, err
+	}
+
+	for len(payload) > maxJSONBytes && len(ev.Data) > 0 {
+		// Estimate excess proportionally and drop at least 15% of remaining data per step
+		// so convergence takes only a few iterations even under worst-case 6x JSON escaping.
+		excessRatio := float64(len(payload)-maxJSONBytes) / float64(len(payload))
+		if excessRatio < 0.15 {
+			excessRatio = 0.15
+		}
+		dropBytes := int(float64(len(ev.Data)) * excessRatio)
+		if dropBytes < 1 {
+			dropBytes = 1
+		}
+		if dropBytes >= len(ev.Data) {
+			ev.Data = ""
+		} else {
+			ev.Data = trimLeadingUTF8Lines(ev.Data, dropBytes)
+		}
+		payload, err = json.Marshal(ev)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return payload, nil
+}
+
+func trimLeadingUTF8Lines(s string, minDropBytes int) string {
+	if minDropBytes <= 0 {
+		return s
+	}
+	if minDropBytes >= len(s) {
+		return ""
+	}
+	cut := minDropBytes
+	for cut < len(s) && !utf8.RuneStart(s[cut]) {
+		cut++
+	}
+	if cut >= len(s) {
+		return ""
+	}
+	// Advance to the next newline when possible so we don't slice mid-ANSI escape sequence.
+	if nl := strings.IndexByte(s[cut:], '\n'); nl >= 0 && cut+nl+1 < len(s) {
+		return s[cut+nl+1:]
+	}
+	return s[cut:]
 }
 
 func isSameHostOrigin(origin, reqHost string, requireTLS bool) bool {

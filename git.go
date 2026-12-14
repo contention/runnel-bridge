@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -372,7 +373,25 @@ func (s *Server) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		info, err := os.Lstat(target)
+		lstatInfo, err := os.Lstat(target)
+		if err != nil {
+			writeFSError(w, err)
+			return
+		}
+		if lstatInfo.Mode()&os.ModeSymlink != 0 || !lstatInfo.Mode().IsRegular() {
+			writeJSONError(w, http.StatusBadRequest, "untracked path is not a regular file")
+			return
+		}
+		// Open with O_NONBLOCK and verify the opened fd via f.Stat() to prevent
+		// Stat->Open TOCTOU races or blocking on a FIFO swap.
+		f, err := os.OpenFile(target, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+		if err != nil {
+			writeFSError(w, err)
+			return
+		}
+		defer f.Close()
+
+		info, err := f.Stat()
 		if err != nil {
 			writeFSError(w, err)
 			return
@@ -385,12 +404,6 @@ func (s *Server) handleGitDiff(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, GitDiffResponse{Diff: "", Truncated: true})
 			return
 		}
-		f, err := os.Open(target)
-		if err != nil {
-			writeFSError(w, err)
-			return
-		}
-		defer f.Close()
 
 		data, err := io.ReadAll(io.LimitReader(f, maxDiffBytes+1))
 		if err != nil {
