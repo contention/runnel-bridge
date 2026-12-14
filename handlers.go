@@ -452,21 +452,33 @@ type createSessionRequest struct {
 	Dir  string `json:"dir,omitempty"`
 }
 
+func (s *Server) defaultSessionStartDir() string {
+	if s.homeDir != "" && s.checkAllowedPath(s.homeDir) == nil {
+		return s.homeDir
+	}
+	if len(s.allowedRoots) > 0 {
+		return s.allowedRoots[0]
+	}
+	return s.homeDir
+}
+
 func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	req, ok := decodeJSONBody[createSessionRequest](w, r, 4096, true)
 	if !ok {
 		return
 	}
 
+	explicitDir := ""
 	if trimmedDir := strings.TrimSpace(req.Dir); trimmedDir != "" {
 		cleanDir := resolvePath(trimmedDir, s.homeDir)
 		if err := s.checkAllowedPath(cleanDir); err != nil {
 			writeFSError(w, err)
 			return
 		}
+		explicitDir = cleanDir
 	}
 
-	session, err := s.tmux.NewSession(r.Context(), req.Name, req.Dir)
+	session, err := s.tmux.NewSessionWithDefaultDir(r.Context(), req.Name, explicitDir, s.defaultSessionStartDir())
 	if err != nil {
 		writeTmuxError(w, err)
 		return

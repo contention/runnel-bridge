@@ -429,10 +429,14 @@ func TestUnitQRCodeAndServiceTemplates(t *testing.T) {
 		Addr:       ":7681",
 		ReadOnly:   true,
 		LogPath:    "/Users/alice/Library/Logs/runneld.log",
+		WorkingDir: "/Users/alice",
 	}
 	plist := renderLaunchAgentPlist(spec)
 	if !strings.Contains(plist, launchAgentLabel) || !strings.Contains(plist, "--token-file") || !strings.Contains(plist, "--read-only") {
 		t.Fatalf("unexpected plist output:\n%s", plist)
+	}
+	if !strings.Contains(plist, "<key>WorkingDirectory</key>\n    <string>/Users/alice</string>") {
+		t.Fatalf("expected WorkingDirectory in plist output:\n%s", plist)
 	}
 	unit := renderSystemdUnit(spec)
 	if !strings.Contains(unit, "ExecStart=/usr/local/bin/runneld --addr :7681 --token-file /home/alice/.config/runneld/token --read-only") {

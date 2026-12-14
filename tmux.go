@@ -278,7 +278,17 @@ func (c *TmuxClient) HasSession(ctx context.Context, name string) (bool, error) 
 }
 
 // NewSession creates a new detached tmux session. If name is empty, tmux assigns one.
+// When startDir is empty, tmux starts the session in the user's home directory without
+// pinning @default_dir (so subsequent new windows follow the active pane's directory).
 func (c *TmuxClient) NewSession(ctx context.Context, name, startDir string) (Session, error) {
+	return c.NewSessionWithDefaultDir(ctx, name, startDir, "")
+}
+
+// NewSessionWithDefaultDir creates a new detached tmux session. When startDir is non-empty,
+// the session starts there and saves @default_dir. When startDir is empty, the session starts
+// in defaultStartDir (or os.UserHomeDir() if empty) without setting @default_dir so new
+// sessions never inherit runneld's own working directory (such as "/" under launchd).
+func (c *TmuxClient) NewSessionWithDefaultDir(ctx context.Context, name, startDir, defaultStartDir string) (Session, error) {
 	const format = "#{session_id}" + tmuxFieldSep + "#{session_name}" + tmuxFieldSep + "#{session_windows}" + tmuxFieldSep + "#{session_attached}" + tmuxFieldSep + "#{session_created}" + tmuxFieldSep + "#{session_activity}"
 	args := []string{"new-session", "-d", "-P", "-F", format}
 	if name != "" {
@@ -295,6 +305,18 @@ func (c *TmuxClient) NewSession(ctx context.Context, name, startDir string) (Ses
 		}
 		cleanDir = validated
 		args = append(args, "-c", cleanDir)
+	} else {
+		launchDir := strings.TrimSpace(defaultStartDir)
+		if launchDir == "" {
+			if home, err := os.UserHomeDir(); err == nil {
+				launchDir = strings.TrimSpace(home)
+			}
+		}
+		if launchDir != "" {
+			if validated, err := validateDirectory(launchDir); err == nil {
+				args = append(args, "-c", validated)
+			}
+		}
 	}
 
 	out, stderr, err := c.run(ctx, args...)

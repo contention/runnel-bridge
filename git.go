@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +19,9 @@ import (
 )
 
 var (
-	ErrNotGitRepo     = errors.New("not a git repository")
-	validCommitRef    = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
+	ErrNotGitRepo      = errors.New("not a git repository")
+	ErrGitLookupFailed = errors.New("git lookup failed")
+	validCommitRef     = regexp.MustCompile(`^[0-9a-fA-F]{4,64}$`)
 	validBranchNameRe = regexp.MustCompile(`^[a-zA-Z0-9._/@-]{1,128}$`)
 	gitRemoteURLRe    = regexp.MustCompile(`https?://[^\s<>"]+`)
 	gitPushRefRe      = regexp.MustCompile(`(?m)^\s*(?:\*\s+\[new branch\]|[0-9a-fA-F]+\.\.\.?[0-9a-fA-F]+)\s+\S+\s+->\s+(\S+)`)
@@ -141,9 +143,33 @@ func (s *Server) resolveGitRoot(ctx context.Context, rawPath string) (string, er
 	if err := s.checkAllowedPath(clean); err != nil {
 		return "", err
 	}
-	out, _, err := runGitReadOnly(ctx, clean, "rev-parse", "--show-toplevel")
-	if err != nil {
+	// Verify the target directory exists and is readable before running git so
+	// OS permission errors (e.g. macOS TCC on external volumes or Desktop/Documents)
+	// are surfaced as 403 instead of being misreported as "not a git repository".
+	dirFile, openErr := os.Open(clean)
+	if openErr != nil {
+		return "", openErr
+	}
+	info, statErr := dirFile.Stat()
+	if statErr == nil && info.IsDir() {
+		// On macOS, os.Open on a TCC-protected directory can succeed until ReadDir
+		// or chdir is attempted; read at most one entry to surface EPERM early.
+		if _, readErr := dirFile.ReadDir(1); readErr != nil && !errors.Is(readErr, io.EOF) {
+			_ = dirFile.Close()
+			return "", readErr
+		}
+	}
+	_ = dirFile.Close()
+	if statErr != nil {
+		return "", statErr
+	}
+	if !info.IsDir() {
 		return "", ErrNotGitRepo
+	}
+
+	out, stderr, err := runGitReadOnly(ctx, clean, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return "", classifyGitLookupError(stderr, err)
 	}
 	root := strings.TrimSpace(out)
 	if root == "" {
@@ -153,6 +179,24 @@ func (s *Server) resolveGitRoot(ctx context.Context, rawPath string) (string, er
 		return "", err
 	}
 	return root, nil
+}
+
+func classifyGitLookupError(stderr string, err error) error {
+	if errors.Is(err, exec.ErrNotFound) {
+		return err
+	}
+	trimmed := strings.TrimSpace(stderr)
+	lower := strings.ToLower(trimmed)
+	switch {
+	case strings.Contains(lower, "operation not permitted") || strings.Contains(lower, "permission denied"):
+		return os.ErrPermission
+	case strings.Contains(lower, "not a git repository"):
+		return ErrNotGitRepo
+	case trimmed != "":
+		return fmt.Errorf("%w: %s", ErrGitLookupFailed, trimmed)
+	default:
+		return ErrNotGitRepo
+	}
 }
 
 func (s *Server) handleGitStatus(w http.ResponseWriter, r *http.Request) {
@@ -1231,6 +1275,22 @@ func writeGitLookupError(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusBadRequest, "not a git repository")
 	case errors.Is(err, ErrPathForbidden):
 		writeJSONError(w, http.StatusForbidden, "path is outside allowed roots")
+	case os.IsPermission(err):
+		if runtime.GOOS == "darwin" {
+			writeJSONError(w, http.StatusForbidden, "permission denied — if this folder is on an external drive or protected macOS folder, grant runneld Full Disk Access in System Settings → Privacy & Security and restart runneld")
+			return
+		}
+		writeJSONError(w, http.StatusForbidden, "permission denied")
+	case os.IsNotExist(err):
+		writeJSONError(w, http.StatusNotFound, "directory not found")
+	case errors.Is(err, exec.ErrNotFound):
+		writeJSONError(w, http.StatusServiceUnavailable, "git is not installed or not on runneld's PATH")
+	case errors.Is(err, ErrGitLookupFailed):
+		msg := strings.TrimSpace(strings.TrimPrefix(err.Error(), ErrGitLookupFailed.Error()+":"))
+		if msg == "" {
+			msg = "git lookup failed"
+		}
+		writeJSONError(w, http.StatusBadRequest, msg)
 	default:
 		writeInternalError(w, "git lookup failed", err)
 	}

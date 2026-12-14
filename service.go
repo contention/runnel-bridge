@@ -379,6 +379,7 @@ type serviceSpec struct {
 	FSRoots    string
 	ReadOnly   bool
 	LogPath    string
+	WorkingDir string
 }
 
 func (s serviceSpec) args() []string {
@@ -402,6 +403,11 @@ func renderLaunchAgentPlist(spec serviceSpec) string {
 		argLines.WriteString(fmt.Sprintf("        <string>%s</string>\n", xmlEscape(a)))
 	}
 
+	workingDirBlock := ""
+	if spec.WorkingDir != "" {
+		workingDirBlock = fmt.Sprintf("    <key>WorkingDirectory</key>\n    <string>%s</string>\n", xmlEscape(spec.WorkingDir))
+	}
+
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -411,7 +417,7 @@ func renderLaunchAgentPlist(spec serviceSpec) string {
     <key>ProgramArguments</key>
     <array>
 %s    </array>
-    <key>EnvironmentVariables</key>
+%s    <key>EnvironmentVariables</key>
     <dict>
         <key>PATH</key>
         <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
@@ -428,7 +434,7 @@ func renderLaunchAgentPlist(spec serviceSpec) string {
     <string>%s</string>
 </dict>
 </plist>
-`, launchAgentLabel, argLines.String(), xmlEscape(spec.LogPath), xmlEscape(spec.LogPath))
+`, launchAgentLabel, argLines.String(), workingDirBlock, xmlEscape(spec.LogPath), xmlEscape(spec.LogPath))
 }
 
 func renderSystemdUnit(spec serviceSpec) string {
@@ -464,6 +470,7 @@ func validateServiceSpec(spec serviceSpec) error {
 		"socket":      spec.Socket,
 		"fs-root":     spec.FSRoots,
 		"log path":    spec.LogPath,
+		"working dir": spec.WorkingDir,
 	}
 	for name, val := range fields {
 		if strings.ContainsAny(val, "\r\n\x00") {
@@ -579,6 +586,7 @@ func serviceInstall(args []string) int {
 		FSRoots:    *fsRoots,
 		ReadOnly:   *readOnly,
 		LogPath:    filepath.Join(home, "Library", "Logs", "runneld.log"),
+		WorkingDir: home,
 	}
 	if err := validateServiceSpec(spec); err != nil {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)

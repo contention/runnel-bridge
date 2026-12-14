@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -1324,5 +1325,61 @@ func TestUnitTmuxClientFeaturesAndPTYCoalescing(t *testing.T) {
 	}
 	if isScreenClearChunk([]byte("\x1b[32mhello\x1b[0m")) {
 		t.Fatalf("expected normal colored text not to be classified as screen clear")
+	}
+}
+
+func TestUnitGitStatusErrorClassification(t *testing.T) {
+	// 1. classifyGitLookupError distinguishes permissions, missing git, dubious ownership, and non-repo.
+	if err := classifyGitLookupError("fatal: cannot change to '/Volumes/DevDrive/repos/runnel': Operation not permitted\n", errors.New("exit 128")); !os.IsPermission(err) {
+		t.Fatalf("expected permission error for Operation not permitted, got %v", err)
+	}
+	if err := classifyGitLookupError("fatal: cannot open '.git': Permission denied\n", errors.New("exit 128")); !os.IsPermission(err) {
+		t.Fatalf("expected permission error for Permission denied, got %v", err)
+	}
+	if err := classifyGitLookupError("fatal: not a git repository (or any of the parent directories): .git\n", errors.New("exit 128")); !errors.Is(err, ErrNotGitRepo) {
+		t.Fatalf("expected ErrNotGitRepo, got %v", err)
+	}
+	if err := classifyGitLookupError("fatal: detected dubious ownership in repository at '/repo'\n", errors.New("exit 128")); !errors.Is(err, ErrGitLookupFailed) {
+		t.Fatalf("expected ErrGitLookupFailed for dubious ownership, got %v", err)
+	}
+	if err := classifyGitLookupError("", exec.ErrNotFound); !errors.Is(err, exec.ErrNotFound) {
+		t.Fatalf("expected exec.ErrNotFound, got %v", err)
+	}
+
+	const token = "git-err-classification-token-12345"
+	srv := NewServer(NewTmuxClient("unused"), token)
+	handler := srv.Handler()
+
+	// 2. Non-existent directory returns 404 instead of 200 {"is_repo": false}.
+	missingDir := filepath.Join(t.TempDir(), "does-not-exist")
+	req := httptest.NewRequest(http.MethodGet, "/git/status?path="+url.QueryEscape(missingDir), nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for nonexistent dir, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Unreadable directory (chmod 0000) returns 403 instead of 200 {"is_repo": false}.
+	if os.Geteuid() != 0 {
+		lockedDir := filepath.Join(t.TempDir(), "locked")
+		if err := os.Mkdir(lockedDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(lockedDir, 0o000); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(lockedDir, 0o700) })
+
+		req = httptest.NewRequest(http.MethodGet, "/git/status?path="+url.QueryEscape(lockedDir), nil)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec = httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for unreadable dir, got %d: %s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(strings.ToLower(rec.Body.String()), "permission denied") {
+			t.Fatalf("expected permission denied error body, got %s", rec.Body.String())
+		}
 	}
 }

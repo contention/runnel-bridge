@@ -708,3 +708,44 @@ func waitOutputContaining(t *testing.T, ch <-chan []byte, substr string) {
 		}
 	}
 }
+
+func TestCreateSessionDefaultsToHomeDir(t *testing.T) {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		t.Skip("tmux not installed")
+	}
+
+	fakeHome := t.TempDir()
+	if eval, err := filepath.EvalSymlinks(fakeHome); err == nil {
+		fakeHome = eval
+	}
+
+	socket := fmt.Sprintf("runneld-home-%d", time.Now().UnixNano())
+	tmux := NewTmuxClient(socket)
+	t.Cleanup(func() {
+		_ = exec.Command("tmux", "-L", socket, "kill-server").Run()
+	})
+
+	const token = "test-default-home-token"
+	srv := NewServer(tmux, token, ServerConfig{HomeDir: fakeHome})
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	var created Session
+	doJSON(t, http.MethodPost, ts.URL+"/sessions", token, map[string]string{"name": "home-default"}, http.StatusCreated, &created)
+	if created.Dir != "" {
+		t.Fatalf("expected @default_dir to remain unset when dir is omitted, got %q", created.Dir)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cwd, err := tmux.SessionCWD(ctx, "home-default")
+	if err != nil {
+		t.Fatalf("SessionCWD failed: %v", err)
+	}
+	if eval, err := filepath.EvalSymlinks(cwd); err == nil {
+		cwd = eval
+	}
+	if cwd != fakeHome {
+		t.Fatalf("expected new session without dir to start in home %q, got %q", fakeHome, cwd)
+	}
+}
